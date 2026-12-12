@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tests"))
 from fixtures import load_fixture  # noqa: E402
 
-from torch_limma import ebayes, lm_fit, phylo_eb, phylo_reml, phylode_consensus, split_replicates  # noqa: E402
+from torch_limma import ebayes, lm_fit, phylo_eb, phylo_eb_pvalues, phylo_reml, phylode_consensus, split_replicates  # noqa: E402
 
 
 def pvals(y, X, V):
@@ -55,8 +55,8 @@ def main():
             Vc = phylode_consensus(fits, C, args.model)["V"]
             eb = phylo_eb(y, X, C, args.model, device=args.device)
             for meth, V in [("oracle V", torch.as_tensor(Vk[k])), ("phyloDE consensus", Vc),
-                            ("per-gene EB", eb["V"])]:
-                p = pvals(y, X, V)
+                            ("per-gene EB, posterior-mean V", eb["V"]), ("per-gene EB, mixture p", None)]:
+                p = pvals(y, X, V) if V is not None else phylo_eb_pvalues(y, X, eb)[:, 1].cpu().numpy()
                 null = ~de if scen != "null" else np.ones(G, bool)
                 o = np.sort(p)
                 bh = np.minimum.accumulate((o * G / np.arange(1, G + 1))[::-1])[::-1]

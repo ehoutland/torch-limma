@@ -5,7 +5,7 @@ import pytest
 import torch
 from fixtures import load_fixture
 
-from torch_limma import lm_fit, phylo_eb, phylo_reml, phylode_consensus, split_replicates
+from torch_limma import ebayes, lm_fit, phylo_eb, phylo_eb_pvalues, phylo_reml, phylode_consensus, split_replicates
 from torch_limma.lmfit import as_tensor
 from torch_limma.phylo import _grid_n2llh, _npmle_squarem, phylo_eb_grid
 
@@ -86,3 +86,14 @@ def test_lm_fit_per_gene_cov(mr):
         assert torch.allclose(fit.coefficients[i], one.coefficients[0], rtol=1e-10, atol=1e-12)
         assert torch.allclose(fit.stdev_unscaled[i], one.stdev_unscaled[0], rtol=1e-10)
         assert torch.allclose(fit.sigma[i], one.sigma[0], rtol=1e-10)
+
+
+def test_mixture_pvalues_single_support(mr):
+    """With all prior mass on one grid point the mixture p-values are that point's p-values."""
+    X, C, y = mr
+    eb = phylo_eb(y[:200], X, C, n_alpha=4, n_lambda=6)
+    k = int(torch.argmax(eb["prior"]))
+    one = dict(eb, prior=torch.nn.functional.one_hot(torch.tensor(k), len(eb["prior"])).to(eb["prior"]))
+    p = phylo_eb_pvalues(y[:200], X, one)
+    ref = ebayes(lm_fit(y[:200], X, sample_cov=eb["grid"]["V"][k])).p_value
+    assert torch.allclose(p, ref, rtol=1e-12)

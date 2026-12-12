@@ -525,3 +525,24 @@ def phylo_eb(y, design, C, model="OUfixedRoot", n_alpha=20, n_lambda=30, bounds=
         t = torch.as_tensor(1 - _rho_prime(grid["alpha"].numpy(), T), dtype=DTYPE, device=Y.device)
         out["t_alpha"] = post @ t
     return out
+
+
+def phylo_eb_pvalues(y, design, eb, trend=False, eps=1e-8):
+    """Moderated-t p-values averaged over each gene's posterior on the EB grid: sum_k w_gk p_gk,
+    with p_gk from lm_fit(sample_cov=V_k) + ebayes over the prior's support points.
+
+    Under flat priors on the coefficients this is twice the posterior probability of the
+    wrong sign, so it carries the uncertainty in V that a plug-in covariance ignores.
+    Returns (genes, coefficients).
+    """
+    from .ebayes import ebayes
+    from .lmfit import lm_fit
+
+    support = torch.nonzero(eb["prior"] > eps).flatten()
+    w = eb["posterior"][:, support]
+    w = w / w.sum(1, keepdim=True)
+    p = 0
+    for j, k in enumerate(support.tolist()):
+        fit = ebayes(lm_fit(y, design, sample_cov=eb["grid"]["V"][k]), trend=trend)
+        p = p + w[:, j:j + 1].to(fit.p_value.device) * fit.p_value
+    return p
