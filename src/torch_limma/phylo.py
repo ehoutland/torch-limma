@@ -1,0 +1,397 @@
+"""Phylogenetic covariance models: per-gene REML fits and phyloDE's consensus tree.
+
+Covariance models for n samples at the tips of an ultrametric tree (replicates
+as zero-length tips), given the tree's Brownian-motion covariance C (n x n,
+C[i, j] = shared path length from the root):
+
+* BM with measurement error: V = C + s I.
+* OU with fixed root and measurement error (phylolm "OUfixedRoot"):
+  V = exp(-2 a (T - C)) - exp(-2 a T) + s I, T the tree height.
+
+Each gene is fitted by REML as phylolm(REML=TRUE) parametrises it: sigma^2 is
+profiled out, and log(s) (and log(a)) are optimised within bounds. phylolm uses
+optim's L-BFGS-B with finite-difference gradients; here the optimum is found by
+a batched, box-constrained Newton method with exact derivatives, so estimates
+agree with phylolm up to its optimiser tolerance.
+
+phylode_consensus() reproduces phyloDE's consensus step: atanh-transformed
+per-gene parameters, an asymmetric trimmed mean, and the covariance of the
+transformed, unit-height consensus tree, for use as lm_fit(sample_cov=V).
+"""
+
+import math
+
+import numpy as np
+import torch
+
+from ._rstats import zeroin
+from .lmfit import DTYPE, as_tensor
+
+LOG2PI = math.log(2 * math.pi)
+
+
+def sample_cov_from_species(C_species, species_of_sample):
+    """BM covariance among samples from the species-level covariance.
+
+    C_species is (S, S); species_of_sample gives each sample's species index.
+    Replicates of a species share its whole root-to-tip path.
+    """
+    C = as_tensor(C_species)
+    idx = torch.as_tensor(np.asarray(species_of_sample), dtype=torch.long)
+    return C[idx][:, idx]
+
+
+def phylode_bounds(C):
+    """phyloDE's defaults: alpha bounds from relative half-lives 1e-4..1e4 of the tree
+    height (capped for underflow), and sigma2_error >= sqrt(eps) * height."""
+    h = float(C.diagonal().max())
+    a_min = math.log(2) / (1e4 * h)
+    a_max = math.log(2) / (1e-4 * h)
+    a_max = min(a_max, -math.log(np.finfo(float).tiny ** 0.75) / (2 * h))
+    return dict(alpha=(a_min, a_max), sigma2_error=(math.sqrt(np.finfo(float).eps) * h, 1e16))
+
+
+def ou_fixed_root_cov(C, alpha, T=None):
+    """OUfixedRoot covariance (unit sigma^2 / (2 alpha) scale) for alpha of shape (G,)."""
+    if T is None:
+        T = C.diagonal().max()
+    a = alpha[:, None, None]
+    return torch.exp(-2 * a * (T - C)) * (-torch.expm1(-2 * a * C))
+
+
+def _reml_terms(XtX, Xty, yty, logdetV, n):
+    """-2 REML log-likelihood (phylolm's n2llh) from whitened cross-products."""
+    d = XtX.shape[-1]
+    L = torch.linalg.cholesky(XtX)
+    beta = torch.cholesky_solve(Xty[..., None], L)[..., 0]
+    rss = yty - (beta * Xty).sum(-1)
+    s2 = rss / (n - d)
+    ldXX = 2 * torch.log(L.diagonal(dim1=-2, dim2=-1)).sum(-1)
+    return (n - d) * (LOG2PI + 1 + torch.log(s2)) + logdetV + ldXX, s2
+
+
+def _species_stats(X, Y, species, k):
+    """Sufficient statistics splitting samples into within-species deviations and
+    (count-scaled) species sums: V = Z K Z' + s I acts as s on the former and as
+    s + K~ on the latter, K~ = A^1/2 K A^1/2 with A the replicate counts."""
+    Z = torch.nn.functional.one_hot(species, k).to(X.dtype)
+    cnt = Z.sum(0)
+    if bool((cnt == 0).any()):
+        raise ValueError("every species needs at least one sample")
+    ra = cnt.rsqrt()
+    zx = ra[:, None] * (Z.T @ X)
+    zy = (Y @ Z) * ra
+    Xm = X - Z @ ((Z.T @ X) / cnt[:, None])
+    Ym = Y - ((Y @ Z) / cnt) @ Z.T
+    return dict(zx=zx, zy=zy, XXw=Xm.T @ Xm, Xyw=Ym @ X, yyw=(Ym * Ym).sum(1), ra=ra,
+                n=X.shape[0], k=k)
+
+
+def _species_objective(st, K_fn, u_s):
+    """REML objective for V = Z K Z' + s I; K_fn(u, idx) gives the (k, k) or (B, k, k)
+    species covariance, u_s(u) the log of s."""
+    n, k = st["n"], st["k"]
+
+    def f(u, idx):
+        s = torch.exp(u_s(u))
+        K = K_fn(u, idx)
+        Kt = K / (st["ra"][:, None] * st["ra"][None, :])
+        M = Kt + s[:, None, None] * torch.eye(k, dtype=s.dtype, device=s.device)
+        L = torch.linalg.cholesky(M)
+        B = len(idx)
+        zx = torch.linalg.solve_triangular(L, st["zx"].expand(B, k, -1), upper=False)
+        zy = torch.linalg.solve_triangular(L, st["zy"][idx][:, :, None], upper=False)[:, :, 0]
+        XtX = st["XXw"] / s[:, None, None] + zx.transpose(1, 2) @ zx
+        Xty = st["Xyw"][idx] / s[:, None] + (zx * zy[:, :, None]).sum(1)
+        yty = st["yyw"][idx] / s + (zy * zy).sum(1)
+        logdet = (n - k) * torch.log(s) + 2 * torch.log(L.diagonal(dim1=1, dim2=2)).sum(1)
+        return _reml_terms(XtX, Xty, yty, logdet, n)
+
+    return f
+
+
+def _box_newton(f, u0, lo, hi, max_iter=200, gtol=1e-9, dtol=1e-12):
+    """Minimise f(u, genes) (one value per gene) over boxes lo <= u <= hi per gene, by projected Newton.
+
+    Exact gradient and Hessian by autograd; the Hessian of the free coordinates is
+    shifted to be positive definite; backtracking (Armijo) line search on the
+    projected path. Returns u and the objective at u.
+    """
+    u = u0.clone()
+    G, k = u.shape
+    active = torch.ones(G, dtype=torch.bool, device=u.device)
+    for _ in range(max_iter):
+        idx = torch.nonzero(active).flatten()
+        if idx.numel() == 0:
+            break
+        ua = u[idx].clone().requires_grad_(True)
+        fa = f(ua, idx)[0]
+        g = torch.autograd.grad(fa.sum(), ua, create_graph=True)[0]
+        H = torch.stack([torch.autograd.grad(g[:, j].sum(), ua, retain_graph=True)[0]
+                         for j in range(k)], 1).detach()
+        g = g.detach()
+        fa = fa.detach()
+        ua = ua.detach()
+        lo_a, hi_a = lo[idx], hi[idx]
+        at_lo = (ua <= lo_a) & (g > 0)
+        at_hi = (ua >= hi_a) & (g < 0)
+        free = ~(at_lo | at_hi)
+        pg = torch.where(free, g, torch.zeros_like(g))
+        done = pg.abs().amax(1) < gtol
+        # Newton direction on free coordinates
+        ff = free[:, :, None] & free[:, None, :]
+        Hf = torch.where(ff, H, torch.zeros_like(H)) + torch.diag_embed((~free).to(H.dtype))
+        ev = torch.linalg.eigvalsh(Hf)
+        # indefinite or near-singular Hessian: Levenberg shift, and cap the step at
+        # 5 log-units so the line search starts from a sensible trial point
+        shift = torch.where(ev[:, 0] > 1e-8 * ev.abs().amax(1).clamp(min=1e-300),
+                            torch.zeros_like(ev[:, 0]),
+                            ev[:, 0].neg().clamp(min=0) + 1e-3 * (1 + pg.abs().amax(1)))
+        Hf = Hf + shift[:, None, None] * torch.eye(k, dtype=H.dtype, device=H.device)
+        d = -torch.linalg.solve(Hf, pg[:, :, None])[:, :, 0]
+        d = d * torch.clamp(5 / d.abs().amax(1).clamp(min=1e-300), max=1)[:, None]
+        # Newton decrement: predicted decrease of f is about -g.d / 2
+        done |= -(pg * d).sum(1) < dtol
+        t = torch.ones(idx.numel(), dtype=u.dtype, device=u.device)
+        searching = ~done
+        unew = ua.clone()
+        fnew = fa.clone()
+        for _ls in range(40):
+            sidx = torch.nonzero(searching).flatten()
+            if sidx.numel() == 0:
+                break
+            cand = torch.minimum(torch.maximum(ua[sidx] + t[sidx, None] * d[sidx], lo_a[sidx]), hi_a[sidx])
+            fc = f(cand, idx[sidx])[0].detach()
+            ok = torch.isfinite(fc) & (fc <= fa[sidx] + 1e-4 * (g[sidx] * (cand - ua[sidx])).sum(1))
+            acc = sidx[ok]
+            unew[acc] = cand[ok]
+            fnew[acc] = fc[ok]
+            searching[acc] = False
+            t[sidx[~ok]] /= 2
+        moved = ~done & ~searching
+        stalled = ~done & searching
+        small = moved & ((unew - ua).abs().amax(1) < 1e-12)
+        u[idx] = torch.where(moved[:, None], unew, ua)
+        finished = done | stalled | small
+        active[idx[finished]] = False
+    fu, s2 = f(u, torch.arange(G, device=u.device))
+    return u, fu.detach(), s2.detach()
+
+
+def _grid_starts(f, u0, lo, hi, n, m):
+    """The m best points per gene among u0 and a grid over the box (n per coordinate)."""
+    G, k = u0.shape
+    idx = torch.arange(G, device=u0.device)
+    with torch.no_grad():
+        axes = [torch.linspace(float(lo[j]), float(hi[j]), n, dtype=u0.dtype, device=u0.device)
+                for j in range(k)]
+        pts = torch.cat([torch.cartesian_prod(*axes).reshape(-1, k)], 0)
+        vals = torch.stack([f(p.expand(G, k), idx)[0] for p in pts], 1)
+        vals = torch.where(torch.isfinite(vals), vals, torch.full_like(vals, float("inf")))
+        order = torch.argsort(vals, dim=1)[:, :m - 1] if m > 1 else None
+        starts = [u0]
+        if m > 1:
+            starts += [pts[order[:, j]] for j in range(m - 1)]
+        best = pts[torch.argmin(vals, 1)]
+        f0 = f(u0, idx)[0]
+        starts[0] = torch.where((f0 <= vals.min(1).values)[:, None], u0, best) if m == 1 else u0
+    return starts
+
+
+def phylo_reml(y, design, C, species=None, model="BM", bounds=None, start=None, device=None,
+               grid=None, starts=None):
+    """Per-gene REML fits of a phylogenetic covariance model (phylolm, REML=TRUE).
+
+    y is genes x samples (no missing values). C is the BM covariance of the species
+    (tree tips) and species[i] the tip index of sample i; replicates of a species
+    sit on zero-length branches. With species=None each sample is its own tip.
+    Returns a dict of tensors (genes,): sigma2 and sigma2_error as phylolm reports
+    them, alpha (OUfixedRoot), and n2llh (-2 REML log-likelihood; logLik = -n2llh/2).
+    """
+    Y = as_tensor(y, device)
+    C = as_tensor(C, Y.device)
+    X = as_tensor(design, Y.device)
+    G, n = Y.shape
+    k = C.shape[0]
+    sp = torch.arange(n) if species is None else torch.as_tensor(np.asarray(species), dtype=torch.long)
+    st = _species_stats(X, Y, sp.to(Y.device), k)
+    b = phylode_bounds(C) if bounds is None else bounds
+    T = float(C.diagonal().max())
+    if grid is None:
+        grid = 200 if model == "BM" else 25
+    if starts is None:
+        starts = 1 if model == "BM" else 4
+    if model == "BM":
+        f = _species_objective(st, lambda u, idx: C, lambda u: u[:, 0])
+        lo = torch.tensor([math.log(b["sigma2_error"][0])], dtype=DTYPE)
+        hi = torch.tensor([math.log(b["sigma2_error"][1])], dtype=DTYPE)
+        u0 = torch.tensor([0.0], dtype=DTYPE) if start is None else torch.log(torch.as_tensor(start, dtype=DTYPE))
+    elif model == "OUfixedRoot":
+        f = _species_objective(st, lambda u, idx: ou_fixed_root_cov(C, torch.exp(u[:, 0]), T),
+                               lambda u: u[:, 1])
+        lo = torch.tensor([math.log(b["alpha"][0]), math.log(b["sigma2_error"][0])], dtype=DTYPE)
+        hi = torch.tensor([math.log(b["alpha"][1]), math.log(b["sigma2_error"][1])], dtype=DTYPE)
+        # phylolm's start: alpha = 0.5 / mean tip height, sigma2_error ratio = 1
+        u0 = torch.tensor([math.log(0.5 / T), 0.0], dtype=DTYPE) if start is None else \
+            torch.log(torch.as_tensor(start, dtype=DTYPE))
+    else:
+        raise ValueError("model must be 'BM' or 'OUfixedRoot'")
+    lo, hi = lo.to(Y.device).expand(G, -1), hi.to(Y.device).expand(G, -1)
+    u0 = torch.minimum(torch.maximum(u0.to(Y.device).expand(G, -1), lo), hi)
+    u, n2llh, s2 = None, None, None
+    for start_u in _grid_starts(f, u0, lo[0], hi[0], grid, starts):
+        ui, fi, si = _box_newton(f, start_u, lo, hi)
+        if u is None:
+            u, n2llh, s2 = ui, fi, si
+        else:
+            better = fi < n2llh
+            u = torch.where(better[:, None], ui, u)
+            n2llh = torch.where(better, fi, n2llh)
+            s2 = torch.where(better, si, s2)
+    out = dict(n2llh=n2llh)
+    if model == "BM":
+        out.update(sigma2=s2, sigma2_error=torch.exp(u[:, 0]) * s2)
+    else:
+        alpha = torch.exp(u[:, 0])
+        out.update(alpha=alpha, sigma2=2 * alpha * s2, sigma2_error=torch.exp(u[:, 1]) * s2)
+    return out
+
+
+def mean_trim2(x, trim):
+    """phyloDE's mean_trim: drop floor(n * trim[0]) lowest and floor(n * trim[1]) highest."""
+    x = np.sort(np.asarray(x, dtype=float)[~np.isnan(x)])
+    n = x.size
+    if max(trim) >= 0.5:
+        return float(np.median(x))
+    lo = int(math.floor(n * trim[0]))
+    hi = n - int(math.floor(n * trim[1]))
+    return float(np.mean(x[lo:hi]))
+
+
+def _rho_prime(alpha, T):
+    a = np.asarray(alpha, dtype=float)
+    out = np.ones_like(a)
+    pos = a > np.finfo(float).eps
+    out[pos] = -np.expm1(-2 * a[pos] * T) / (2 * a[pos] * T)
+    out[np.isnan(a)] = np.nan
+    return out
+
+
+def _lambda_transform_cov(V, lam):
+    """Pagel's lambda on a tree with covariance V, then rescaled to unit height."""
+    d = V.diagonal()
+    W = lam * V + (1 - lam) * torch.diag(d)
+    return W / d.max()
+
+
+def phylode_consensus(fits, C, model="BM", trim=(0.25, 0.05), bounds=None):
+    """phyloDE's consensus tree from per-gene fits (phylo_reml output).
+
+    Returns the consensus covariance V (unit height), the consensus parameters
+    and the per-gene transformed values that were averaged.
+    """
+    C = as_tensor(C).cpu()
+    T = float(C.diagonal().max())
+    s2 = fits["sigma2"].cpu().numpy()
+    s2e = fits["sigma2_error"].cpu().numpy()
+    if model == "BM":
+        lam_g = s2 * T / (s2e + s2 * T)
+        a_lam = np.arctanh(lam_g)
+        lam = math.tanh(mean_trim2(a_lam, trim))
+        V = _lambda_transform_cov(C, lam)
+        return dict(V=V, lambda_error=lam, atanh_lambda_error=a_lam)
+    if model != "OUfixedRoot":
+        raise ValueError("model must be 'BM' or 'OUfixedRoot'")
+    b = phylode_bounds(C) if bounds is None else bounds
+    alpha_g = fits["alpha"].cpu().numpy()
+    trans_alpha = np.arctanh(np.maximum(-1, 1 - _rho_prime(alpha_g, T)))
+    H = -np.expm1(-2 * alpha_g * T)
+    tilde_t = H / (2 * alpha_g)
+    lam_g = s2 * tilde_t / (s2e + s2 * tilde_t)
+    a_lam = np.arctanh(np.maximum(-1, lam_g))
+    target = 1 - math.tanh(mean_trim2(trans_alpha, trim))
+    lo, hi = b["alpha"]
+
+    def g(a):
+        return float(_rho_prime(np.array([a]), T)[0]) - target
+
+    alpha = zeroin(g, lo, hi, g(lo), g(hi), np.finfo(float).eps ** 0.5)
+    lam = math.tanh(mean_trim2(a_lam, trim))
+    Vou = ou_fixed_root_cov(C, torch.tensor([alpha], dtype=DTYPE))[0]
+    V = _lambda_transform_cov(Vou, lam)
+    return dict(V=V, alpha=alpha, lambda_error=lam, trans_alpha=trans_alpha, atanh_lambda_error=a_lam)
+
+
+def _dense_objective(X, Y, cov_fn):
+    """REML objective for a per-gene covariance V = cov_fn(u) of shape (B, n, n)."""
+    n = X.shape[0]
+
+    def f(u, idx):
+        V = cov_fn(u)
+        L, info = torch.linalg.cholesky_ex(V)
+        bad = info != 0
+        L = torch.where(bad[:, None, None], torch.eye(n, dtype=V.dtype, device=V.device), L)
+        Xw = torch.linalg.solve_triangular(L, X.expand(len(idx), n, X.shape[1]), upper=False)
+        yw = torch.linalg.solve_triangular(L, Y[idx][:, :, None], upper=False)[:, :, 0]
+        XtX = Xw.transpose(1, 2) @ Xw
+        Xty = (Xw * yw[:, :, None]).sum(1)
+        yty = (yw * yw).sum(1)
+        logdet = 2 * torch.log(L.diagonal(dim1=1, dim2=2)).sum(1)
+        val, s2 = _reml_terms(XtX, Xty, yty, logdet, n)
+        # a covariance that is not numerically positive definite is outside the domain
+        return torch.where(bad, torch.full_like(val, float("inf")), val), s2
+
+    return f
+
+
+def ar1_reml(y, design, positions=None, device=None, grid=60):
+    """Per-gene REML fit of an AR(1) correlation, as nlme::gls(correlation=corAR1(),
+    method="REML"), for samples at integer positions (default 0..n-1).
+
+    Returns per-gene phi, sigma, coefficients, var_beta and the REML logLik.
+    """
+    Y = as_tensor(y, device)
+    X = as_tensor(design, Y.device)
+    G, n = Y.shape
+    pos = torch.arange(n, dtype=DTYPE, device=Y.device) if positions is None else as_tensor(positions, Y.device)
+    lag = (pos[:, None] - pos[None, :]).abs()
+
+    def cov(u):
+        return torch.tanh(u[:, 0])[:, None, None] ** lag
+
+    f = _dense_objective(X, Y, cov)
+    lo = torch.full((G, 1), -10.0, dtype=DTYPE, device=Y.device)
+    hi = torch.full((G, 1), 10.0, dtype=DTYPE, device=Y.device)
+    u0 = torch.zeros(G, 1, dtype=DTYPE, device=Y.device)
+    u, n2llh, s2 = None, None, None
+    for start_u in _grid_starts(f, u0, lo[0], hi[0], grid, 2):
+        ui, fi, si = _box_newton(f, start_u, lo, hi)
+        if u is None:
+            u, n2llh, s2 = ui, fi, si
+        else:
+            better = fi < n2llh
+            u, n2llh, s2 = (torch.where(better[:, None], ui, u), torch.where(better, fi, n2llh),
+                            torch.where(better, si, s2))
+    V = cov(u)
+    L = torch.linalg.cholesky(V)
+    Xw = torch.linalg.solve_triangular(L, X.expand(G, n, X.shape[1]), upper=False)
+    yw = torch.linalg.solve_triangular(L, Y[:, :, None], upper=False)
+    inv = torch.linalg.inv(Xw.transpose(1, 2) @ Xw)
+    beta = (inv @ (Xw.transpose(1, 2) @ yw))[:, :, 0]
+    return dict(phi=torch.tanh(u[:, 0]), sigma=s2.sqrt(), coefficients=beta,
+                var_beta=s2[:, None, None] * inv, logLik=-n2llh / 2)
+
+
+def split_replicates(C, tol=1e-9):
+    """Species-level covariance and sample -> species index from a sample-level BM
+    covariance in which replicates hang on (near) zero-length branches."""
+    C = np.asarray(C.cpu() if isinstance(C, torch.Tensor) else C, dtype=float)
+    n = C.shape[0]
+    species = -np.ones(n, dtype=int)
+    reps = []
+    for i in range(n):
+        if species[i] < 0:
+            same = (C[i] >= C[i, i] - tol) & (species < 0)
+            species[same] = len(reps)
+            reps.append(i)
+    return torch.as_tensor(C[np.ix_(reps, reps)]), species
