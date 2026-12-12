@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "torch-limma"
+version = "0.0.1"
+description = "limma reimplemented in PyTorch, including GLS with general covariance structures"
+requires-python = ">=3.10"
+dependencies = ["torch", "numpy", "scipy"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/torch_limma"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
