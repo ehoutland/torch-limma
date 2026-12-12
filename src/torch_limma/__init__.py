@@ -1,5 +1,6 @@
 __version__ = "0.0.1"
 
+from .dupcor import duplicate_correlation
 from .contrasts import contrasts_fit
 from .ebayes import ebayes
 from .lmfit import MArrayLM, lm_fit

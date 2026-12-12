@@ -79,10 +79,28 @@ def wls_fit_genewise(X, Y, W, tol=1e-7):
     XX = (X[:, :, None] * X[:, None, :]).reshape(n, p * p)
     gram = (W @ XX).reshape(G, p, p)
     xty = (W * Y) @ X
+    L, kept = chol_keep(gram, tol)
+    rank = kept.sum(1)
+    coef = torch.cholesky_solve((xty * kept)[:, :, None], L)[:, :, 0]
+    unscaled = torch.cholesky_inverse(L) * (kept[:, :, None] & kept[:, None, :])
+    resid = Y - (coef * kept) @ X.T
+    rss = (W * resid ** 2).sum(1)
+    coef = torch.where(kept, coef, torch.full_like(coef, float("nan")))
+    return dict(coefficients=coef, kept=kept, rank=rank, rss=rss, unscaled=unscaled)
+
+
+def chol_keep(gram, tol=1e-7):
+    """Batched column-by-column Cholesky of (B, p, p) Gram matrices with dqrdc2's rank rule.
+
+    Column j is dropped when its residual norm orthogonal to the kept columns falls
+    below tol times its original norm sqrt(gram[j, j]). Dropped columns get an
+    identity row/column in L. Returns L and the kept mask (B, p).
+    """
+    B, p, _ = gram.shape
     orig = gram.diagonal(dim1=1, dim2=2).clamp(min=0).sqrt()
     orig = torch.where(orig == 0, torch.ones_like(orig), orig)
     L = torch.zeros_like(gram)
-    kept = torch.zeros(G, p, dtype=torch.bool, device=X.device)
+    kept = torch.zeros(B, p, dtype=torch.bool, device=gram.device)
     for j in range(p):
         for k in range(j):
             val = (gram[:, j, k] - (L[:, j, :k] * L[:, k, :k]).sum(-1)) / L[:, k, k]
@@ -92,10 +110,4 @@ def wls_fit_genewise(X, Y, W, tol=1e-7):
         L[:, j, :j] *= keep[:, None]
         L[:, j, j] = torch.where(keep, s.clamp(min=0).sqrt(), torch.ones_like(s))
         kept[:, j] = keep
-    rank = kept.sum(1)
-    coef = torch.cholesky_solve((xty * kept)[:, :, None], L)[:, :, 0]
-    unscaled = torch.cholesky_inverse(L) * (kept[:, :, None] & kept[:, None, :])
-    resid = Y - (coef * kept) @ X.T
-    rss = (W * resid ** 2).sum(1)
-    coef = torch.where(kept, coef, torch.full_like(coef, float("nan")))
-    return dict(coefficients=coef, kept=kept, rank=rank, rss=rss, unscaled=unscaled)
+    return L, kept
