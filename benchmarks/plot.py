@@ -25,7 +25,7 @@ plt.rcParams.update({"font.size": 9, "axes.edgecolor": INK2, "axes.labelcolor": 
                      "text.color": INK})
 
 
-def load(specs):
+def load_specs(specs):
     frames = []
     for spec in specs:
         path, _, label = spec.partition("=")
@@ -33,7 +33,11 @@ def load(specs):
         if label:
             df["impl"] = label
         frames.append(df)
-    res = pd.concat(frames, ignore_index=True)
+    return pd.concat(frames, ignore_index=True)
+
+
+def load(specs):
+    res = load_specs(specs)
     res["size"] = res["id"].str.split("_").str[1].astype(int)  # nominal genes (voom filters a few)
     return res
 

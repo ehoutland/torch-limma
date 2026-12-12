@@ -333,9 +333,20 @@ def _dense_objective(X, Y, cov_fn):
     return f
 
 
+def _ar1_whiten(A, phi, gap):
+    """Whiten A (B, n, m) under corr phi^|t_i - t_j| for sorted positions with gaps gap (n - 1,):
+    the AR(1) process is Markov, so w_1 = a_1 and w_i = (a_i - phi^g a_(i-1)) / sqrt(1 - phi^(2g)).
+    Returns the whitened A and log|R|."""
+    rho = phi[:, None] ** gap  # (B, n - 1)
+    p = phi[:, None]
+    v = torch.where(gap == 1, (1 - p) * (1 + p), 1 - (p * p) ** gap)  # 1 - phi^(2 gap)
+    rest = (A[:, 1:] - rho[:, :, None] * A[:, :-1]) * v.rsqrt()[:, :, None]
+    return torch.cat([A[:, :1], rest], 1), torch.log(v).sum(1)
+
+
 def ar1_reml(y, design, positions=None, device=None, grid=60):
     """Per-gene REML fit of an AR(1) correlation, as nlme::gls(correlation=corAR1(),
-    method="REML"), for samples at integer positions (default 0..n-1).
+    method="REML"), for samples at distinct integer positions (default 0..n-1).
 
     Returns per-gene phi, sigma, coefficients, var_beta and the REML logLik.
     """
@@ -343,12 +354,21 @@ def ar1_reml(y, design, positions=None, device=None, grid=60):
     X = as_tensor(design, Y.device)
     G, n = Y.shape
     pos = torch.arange(n, dtype=DTYPE, device=Y.device) if positions is None else as_tensor(positions, Y.device)
-    lag = (pos[:, None] - pos[None, :]).abs()
+    o = torch.argsort(pos)
+    Y, X, pos = Y[:, o], X[o], pos[o]
+    gap = pos.diff()
+    if bool((gap <= 0).any()):
+        raise ValueError("positions must be distinct")
 
-    def cov(u):
-        return torch.tanh(u[:, 0])[:, None, None] ** lag
+    def terms(phi, idx):
+        Xw, logdet = _ar1_whiten(X.expand(len(idx), n, X.shape[1]), phi, gap)
+        yw, _ = _ar1_whiten(Y[idx][:, :, None], phi, gap)
+        return Xw, yw[:, :, 0], logdet
 
-    f = _dense_objective(X, Y, cov)
+    def f(u, idx):
+        Xw, yw, logdet = terms(torch.tanh(u[:, 0]), idx)
+        return _reml_terms(Xw.transpose(1, 2) @ Xw, (Xw * yw[:, :, None]).sum(1), (yw * yw).sum(1), logdet, n)
+
     lo = torch.full((G, 1), -10.0, dtype=DTYPE, device=Y.device)
     hi = torch.full((G, 1), 10.0, dtype=DTYPE, device=Y.device)
     u0 = torch.zeros(G, 1, dtype=DTYPE, device=Y.device)
@@ -361,13 +381,11 @@ def ar1_reml(y, design, positions=None, device=None, grid=60):
             better = fi < n2llh
             u, n2llh, s2 = (torch.where(better[:, None], ui, u), torch.where(better, fi, n2llh),
                             torch.where(better, si, s2))
-    V = cov(u)
-    L = torch.linalg.cholesky(V)
-    Xw = torch.linalg.solve_triangular(L, X.expand(G, n, X.shape[1]), upper=False)
-    yw = torch.linalg.solve_triangular(L, Y[:, :, None], upper=False)
+    phi = torch.tanh(u[:, 0])
+    Xw, yw, _ = terms(phi, torch.arange(G, device=Y.device))
     inv = torch.linalg.inv(Xw.transpose(1, 2) @ Xw)
-    beta = (inv @ (Xw.transpose(1, 2) @ yw))[:, :, 0]
-    return dict(phi=torch.tanh(u[:, 0]), sigma=s2.sqrt(), coefficients=beta,
+    beta = (inv @ (Xw.transpose(1, 2) @ yw[:, :, None]))[:, :, 0]
+    return dict(phi=phi, sigma=s2.sqrt(), coefficients=beta,
                 var_beta=s2[:, None, None] * inv, logLik=-n2llh / 2)
 
 
@@ -384,3 +402,126 @@ def split_replicates(C, tol=1e-9):
             species[same] = len(reps)
             reps.append(i)
     return torch.as_tensor(C[np.ix_(reps, reps)]), species
+
+
+def _alpha_from_t(t, T, lo, hi):
+    """alpha with 1 - rho'(alpha) = t (phyloDE's transformed alpha before atanh), by bisection
+    in log(alpha) within [lo, hi]."""
+    a, b = np.full(t.shape, math.log(lo)), np.full(t.shape, math.log(hi))
+    for _ in range(200):
+        m = (a + b) / 2
+        low = 1 - _rho_prime(np.exp(m), T) < t
+        a, b = np.where(low, m, a), np.where(low, b, m)
+    return np.exp((a + b) / 2)
+
+
+def phylo_eb_grid(C, model="OUfixedRoot", n_alpha=20, n_lambda=30, bounds=None):
+    """Grid of unit-height covariances V(alpha, lambda) = (lambda Vtree + (1 - lambda) diag) / max diag,
+    phyloDE's lambda-transformed tree. lambda is uniform on the logit scale over [-6, 6]; for OU,
+    alpha is uniform in 1 - rho'(alpha) (0 is BM, 1 a star tree) at grid midpoints."""
+    C = as_tensor(C).cpu()
+    T = float(C.diagonal().max())
+    lam = torch.sigmoid(torch.linspace(-6, 6, n_lambda, dtype=DTYPE))
+    if model == "BM":
+        trees, alpha = C[None], torch.full((1,), float("nan"), dtype=DTYPE)
+    elif model == "OUfixedRoot":
+        b = phylode_bounds(C) if bounds is None else bounds
+        t = (np.arange(n_alpha) + 0.5) / n_alpha
+        alpha = torch.as_tensor(_alpha_from_t(t, T, *b["alpha"]), dtype=DTYPE)
+        trees = ou_fixed_root_cov(C, alpha, T)
+    else:
+        raise ValueError("model must be 'BM' or 'OUfixedRoot'")
+    V = torch.stack([_lambda_transform_cov(tr, lm) for tr in trees for lm in lam])
+    a_grid = alpha.repeat_interleave(n_lambda)
+    l_grid = lam.repeat(len(trees))
+    return dict(V=V, alpha=a_grid, lambda_error=l_grid)
+
+
+def _grid_n2llh(Y, X, V, budget=2e7):
+    """-2 REML log-likelihood of every gene (rows of Y) under every covariance V[k]: (G, K)."""
+    G, n = Y.shape
+    K = V.shape[0]
+    kc = max(1, int(budget // (n * G)))
+    out = []
+    for s in range(0, K, kc):
+        L = torch.linalg.cholesky(V[s:s + kc])
+        Xw = torch.linalg.solve_triangular(L, X.expand(len(L), -1, -1), upper=False)
+        Yw = torch.linalg.solve_triangular(L, Y.T.expand(len(L), -1, -1), upper=False)
+        XtX = (Xw.transpose(1, 2) @ Xw)[:, None]
+        Xty = Yw.transpose(1, 2) @ Xw
+        yty = (Yw * Yw).sum(1)
+        logdet = 2 * torch.log(L.diagonal(dim1=1, dim2=2)).sum(1)[:, None]
+        out.append(_reml_terms(XtX, Xty, yty, logdet, n)[0].T)
+    return torch.cat(out, 1)
+
+
+def _npmle_squarem(loglik, max_iter, tol):
+    """Mixture weights pi over K components maximising mean_g log sum_k pi_k exp(loglik[g, k]),
+    by EM accelerated with SQUAREM (Varadhan and Roland 2008, scheme S3), monotone by fallback.
+    Stops when the KKT condition max_k mean_g L_gk / (L pi)_g <= 1 + tol holds; that bound also
+    caps the gap to the optimal mean log-likelihood at log(1 + tol)."""
+    G, K = loglik.shape
+    m = loglik.amax(1, keepdim=True)
+    Lik = torch.exp(loglik - m)
+    off = float(m.mean())
+
+    def em(p):
+        lp = Lik @ p
+        grad = (Lik.T @ (1 / lp)) / G
+        return p * grad, float(torch.log(lp).mean()) + off, float(grad.max())
+
+    p = torch.full((K,), 1 / K, dtype=loglik.dtype, device=loglik.device)
+    for it in range(max_iter):
+        p1, f, kkt = em(p)
+        if kkt <= 1 + tol:
+            break
+        p2, f1, _ = em(p1)
+        r = p1 - p
+        v = p2 - p1 - r
+        a = min(-float(r.norm() / v.norm().clamp(min=1e-300)), -1.0)
+        q = p - 2 * a * r + a * a * v
+        # Pull the step back towards a = -1 (where q = p2) until it is feasible: clamping at
+        # zero instead would make a component unrecoverable under the multiplicative EM update.
+        while bool((q <= 0).any()) and a < -1.0001:
+            a = (a - 1) / 2
+            q = p - 2 * a * r + a * a * v
+        if bool((q <= 0).any()):
+            q = p2
+        q, fq, _ = em(q / q.sum())
+        # em(.) reports the objective at its input; compare the extrapolated point with p1
+        p = q if fq >= f1 else p2
+    return p, f, it + 1
+
+
+def phylo_eb(y, design, C, model="OUfixedRoot", n_alpha=20, n_lambda=30, bounds=None, device=None,
+             max_iter=10000, tol=1e-4):
+    """Per-gene phylogenetic covariances by empirical Bayes over a grid of (alpha, lambda).
+
+    Each gene's REML likelihood (sigma^2 profiled out) is evaluated at every grid
+    covariance; a prior over the grid is estimated by maximising the marginal
+    likelihood over genes (nonparametric MLE, by EM); each gene's covariance is its
+    posterior mean of V. Genes whose likelihood is flat in alpha get the prior's
+    average, which is what keeps the per-gene estimate well posed with few species.
+
+    Returns V (genes, n, n) for lm_fit(sample_cov=V), the grid, the prior weights,
+    posterior means of lambda and of t = 1 - rho'(alpha) (OU), and the per-gene
+    posterior weights.
+    """
+    Y = as_tensor(y, device)
+    X = as_tensor(design, Y.device)
+    grid = phylo_eb_grid(C, model, n_alpha, n_lambda, bounds)
+    Vk = grid["V"].to(Y.device)
+    loglik = -_grid_n2llh(Y, X, Vk) / 2
+    K = Vk.shape[0]
+    pi, ll, it = _npmle_squarem(loglik, max_iter, tol)
+    logpi = torch.log(pi)
+    post = torch.softmax(loglik + logpi, 1)
+    n = Vk.shape[1]
+    V = (post @ Vk.reshape(K, n * n)).reshape(-1, n, n)
+    out = dict(V=V, prior=logpi.exp(), posterior=post, grid=grid, marginal_loglik=ll, iterations=it + 1,
+               lambda_error=post @ grid["lambda_error"].to(Y.device))
+    if model == "OUfixedRoot":
+        T = float(as_tensor(C).diagonal().max())
+        t = torch.as_tensor(1 - _rho_prime(grid["alpha"].numpy(), T), dtype=DTYPE, device=Y.device)
+        out["t_alpha"] = post @ t
+    return out

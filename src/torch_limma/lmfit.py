@@ -90,7 +90,8 @@ def lm_fit(y, design=None, weights=None, genes=None, coef_names=None, device=Non
     given intra-block correlation (limma::gls.series). With sample_cov, an
     n x n positive definite matrix V known up to scale, every gene is fit by
     generalized least squares with Var(y) = sigma^2 W^-1/2 V W^-1/2 (W the
-    weights), by Cholesky whitening.
+    weights), by Cholesky whitening; a genes x n x n sample_cov gives each gene
+    its own V (e.g. from phylo_eb).
     """
     if sample_cov is not None:
         if block is not None or ndups > 1:
@@ -275,10 +276,13 @@ def _gls_cov(y, design, weights, genes, coef_names, device, V, chunk=None):
         raise ValueError("row dimension of design doesn't match column dimension of data object")
     p = design.shape[1]
     V = as_tensor(V, dev)
-    if tuple(V.shape) != (n, n):
-        raise ValueError("sample_cov must be n x n")
+    per_gene = V.dim() == 3
+    if tuple(V.shape) not in ((n, n), (G, n, n)):
+        raise ValueError("sample_cov must be n x n or genes x n x n")
     amean = torch.nanmean(y, dim=1)
-    L = torch.linalg.cholesky(V)
+    # Per-gene covariances: cov_coefficients (used only by contrasts_fit for correlations
+    # between contrasts) come from the gene-averaged covariance.
+    L = torch.linalg.cholesky(V.mean(0) if per_gene else V)
 
     def whiten(A, Lc):
         return torch.linalg.solve_triangular(Lc, A, upper=False)
@@ -292,7 +296,7 @@ def _gls_cov(y, design, weights, genes, coef_names, device, V, chunk=None):
     Xw_design = whiten(design, L)
     qr_design = qr_fit(Xw_design[None], torch.zeros(1, n, 1, dtype=DTYPE, device=dev))
 
-    if bool(obs.all()) and (weights is None or array_weights):
+    if not per_gene and bool(obs.all()) and (weights is None or array_weights):
         sw = torch.ones(n, dtype=DTYPE, device=dev) if weights is None else weights[0].sqrt()
         fit = lm_fit(whiten((y * sw).T, L).T, whiten(design * sw[:, None], L))
         fit = fit.replace(design=design, amean=amean, genes=genes, coef_names=coef_names)
@@ -316,7 +320,7 @@ def _gls_cov(y, design, weights, genes, coef_names, device, V, chunk=None):
     for s in range(0, G, chunk):
         o = obs[s:s + chunk].to(DTYPE)
         m2 = o[:, :, None] * o[:, None, :]
-        Vg = V * m2 + torch.diag_embed(1 - o)
+        Vg = (V[s:s + chunk] if per_gene else V) * m2 + torch.diag_embed(1 - o)
         Lg = torch.linalg.cholesky(Vg)
         Xg = whiten(sw[s:s + chunk, :, None] * design, Lg)
         Yg = whiten(y0[s:s + chunk, :, None], Lg)

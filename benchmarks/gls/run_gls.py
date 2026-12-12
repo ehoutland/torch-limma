@@ -188,6 +188,10 @@ def main():
         outs[did] = out
         print(did, f"{rows[-1]['total']:.2f}s", flush=True)
 
+    res = pd.DataFrame(rows).merge(man[["id", "task", "genes", "samples"]], on="id")
+    os.makedirs(args.out, exist_ok=True)
+    res.to_csv(os.path.join(args.out, "results.csv"), index=False)  # torch results survive an R failure
+
     if not args.skip_r:
         rout = os.path.join(datadir, "r.csv")
         subprocess.run(["Rscript", os.path.join(HERE, "bench_gls.R"), datadir, str(args.r_reps),

@@ -13,7 +13,7 @@ readmat <- function(f, nr, nc) matrix(readBin(f, "double", nr * nc), nr, nc, byr
 tree <- read.tree(text = "(((Hgla:32.9,Fdam:32.9):12.4,Cpor:45.3):37.1,Mmus:82.4);")
 
 rows <- list()
-for (k in which(manifest$run_r)) {
+for (k in which(as.logical(manifest$run_r))) {
   m <- manifest[k, ]
   y <- readmat(file.path(datadir, m$y), m$genes, m$samples)
   design <- readmat(file.path(datadir, m$design), m$samples, m$ncoef)
