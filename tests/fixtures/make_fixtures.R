@@ -34,7 +34,9 @@ ebayes_variants <- function(fit) list(
   trend = fit_out(eBayes(fit, trend = TRUE)),
   robust = fit_out(eBayes(fit, robust = TRUE)),
   trend_robust = fit_out(eBayes(fit, trend = TRUE, robust = TRUE)),
-  proportion_0.1 = fit_out(eBayes(fit, proportion = 0.1, stdev.coef.lim = c(0.5, 2)))
+  proportion_0.1 = fit_out(eBayes(fit, proportion = 0.1, stdev.coef.lim = c(0.5, 2))),
+  legacy_TRUE = fit_out(eBayes(fit, legacy = TRUE)),
+  legacy_FALSE = fit_out(eBayes(fit, legacy = FALSE))
 )
 
 # ---------------------------------------------------------------------------
@@ -88,7 +90,10 @@ save_fixture("squeezevar",
     squeezeVar_robust = squeezeVar(sv_var, sv_df, robust = TRUE),
     squeezeVar_covariate_robust = squeezeVar(sv_var, sv_df, covariate = sv_cov, robust = TRUE),
     squeezeVar_unequal_df = squeezeVar(fitna0$sigma^2, fitna0$df.residual),
-    squeezeVar_unequal_df_robust = squeezeVar(fitna0$sigma^2, fitna0$df.residual, robust = TRUE)
+    squeezeVar_unequal_df_robust = squeezeVar(fitna0$sigma^2, fitna0$df.residual, robust = TRUE),
+    squeezeVar_legacy_FALSE = squeezeVar(sv_var, sv_df, legacy = FALSE),
+    squeezeVar_unequal_df_legacy_TRUE = squeezeVar(fitna0$sigma^2, fitna0$df.residual, legacy = TRUE),
+    squeezeVar_unequal_df_legacy_TRUE_robust = squeezeVar(fitna0$sigma^2, fitna0$df.residual, robust = TRUE, legacy = TRUE)
   ))
 
 # --- OLS lmFit + eBayes + contrasts + topTable -----------------------------
@@ -160,16 +165,16 @@ rownames(counts) <- sprintf("c%03d", 1:Gc)
 counts <- counts[rowSums(counts) > 10, ]
 lib_size <- colSums(counts) * round(runif(nc, 0.9, 1.1), 3)
 
-voom_out <- function(v) list(E = v$E, weights = v$weights, lib.size = v$targets$lib.size,
+voom_out <- function(v) list(E = v$E, weights = v$weights, lib.size = v$targets$lib.size, span = v$span,
                              voom.xy = v$voom.xy, voom.line = v$voom.line)
 v <- voom(counts, cdesign, save.plot = TRUE)
-v_lib <- voom(counts, cdesign, lib.size = lib_size, span = 0.3, save.plot = TRUE)
+v_lib <- voom(counts, cdesign, lib.size = lib_size, span = 0.3, adaptive.span = FALSE, save.plot = TRUE)
 efit_v <- eBayes(lmFit(v, cdesign))
 save_fixture("voom",
   inputs = list(counts = counts, design = cdesign, lib_size = lib_size),
   outputs = list(
     voom = voom_out(v),
-    voom_libsize_span0.3 = voom_out(v_lib),
+    voom_libsize_span0.3_nonadaptive = voom_out(v_lib),
     lmFit_eBayes = fit_out(efit_v),
     topTable_coef2 = tt_out(topTable(efit_v, coef = 2, number = Inf, sort.by = "none"))
   ))
