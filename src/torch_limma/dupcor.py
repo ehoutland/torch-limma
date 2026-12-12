@@ -28,32 +28,36 @@ def unwrapdups(M, ndups=2, spacing=1):
     return A.reshape(nslides * ndups, ngroups * spacing).T
 
 
-def _gamma_dev(y, mu, valid):
-    """Gamma deviance over valid entries; +Inf for infeasible means (dupcor.c gammadev)."""
+def _gamma_dev(y, mu, wt):
+    """Gamma deviance (dupcor.c gammadev) over components with multiplicity wt; +Inf for
+    infeasible means. A pooled component (wt > 1, y its mean) matches the sum over its
+    members up to a constant, which leaves every comparison unchanged."""
+    valid = wt > 0
     bad = (valid & ((mu < 0) | ~torch.isfinite(mu))).any(1)
     skip = (y < 1e-15) & (mu < 1e-15)
     use = valid & ~skip
     bad |= (use & (mu <= 0)).any(1)
     safe = torch.where(use & (mu > 0), mu, torch.ones_like(mu))
-    term = torch.where(use, (y - safe) / safe - torch.log(y / safe), torch.zeros_like(y))
+    term = torch.where(use, wt * ((y - safe) / safe - torch.log(y / safe)), torch.zeros_like(y))
     dev = 2 * term.sum(1)
     return torch.where(bad, torch.full_like(dev, float("inf")), dev)
 
 
-def _gamma_fit(d, y, valid, b0, b1):
+def _gamma_fit(d, y, wt, b0, b1):
     """Identity-link gamma GLM with Levenberg-damped Fisher scoring (dupcor.c gammafit), batched.
 
     Returns updated (b0, b1) and a success mask.
     """
     G = d.shape[0]
     inf = float("inf")
+    valid = wt > 0
     ok = torch.ones(G, dtype=torch.bool, device=d.device)
     zero_y = torch.where(valid, y, torch.zeros_like(y)).amax(1) == 0
     b0 = torch.where(zero_y, torch.zeros_like(b0), b0)
     b1 = torch.where(zero_y, torch.zeros_like(b1), b1)
     active = ~zero_y
     mu = b0[:, None] + b1[:, None] * d
-    dev = _gamma_dev(y, mu, valid)
+    dev = _gamma_dev(y, mu, wt)
     lam = torch.zeros_like(b0)
     for it in range(1, 22):
         if not bool(active.any()):
@@ -67,7 +71,7 @@ def _gamma_fit(d, y, valid, b0, b1):
         fail = active & badv
         ok &= ~fail
         active &= ~fail
-        invv = torch.where(valid & active[:, None], 1 / torch.where(v > 0, v, torch.ones_like(v)),
+        invv = torch.where(valid & active[:, None], wt / torch.where(v > 0, v, torch.ones_like(v)),
                            torch.zeros_like(v))
         res = y - mu
         a = invv.sum(1)
@@ -98,7 +102,7 @@ def _gamma_fit(d, y, valid, b0, b1):
             nb0 = b0_old + c0
             nb1 = b1_old + c1
             nmu = nb0[:, None] + nb1[:, None] * d
-            ndev = _gamma_dev(y, nmu, valid)
+            ndev = _gamma_dev(y, nmu, wt)
             accept = searching & ((ndev <= dev_old) | (ndev / maxmu < 1e-15))
             b0 = torch.where(accept, nb0, b0)
             b1 = torch.where(accept, nb1, b1)
@@ -123,29 +127,48 @@ def _gamma_fit(d, y, valid, b0, b1):
     return b0, b1, ok
 
 
-def _restricted_components(Xt, Zt, yt, obs, tol=1e-7):
-    """Residual-space eigenbasis for a batch of genes.
+def _block_components(design, sw, yt, obs, Z, shared, tol=1e-7):
+    """Residual-space components for a batch of genes, from block-sized algebra.
 
-    Xt (C, n, p) and yt (C, n) are sqrt-weighted with zero rows for missing
-    observations, Zt (C, n, B) the block indicators with zero rows for missing.
-    Returns predictor d^2 (C, n), squared response r^2 (C, n), the valid mask
-    (C, n) of the nobs - rank residual-space components, and the fixed-effect rank.
+    With X~ = sqrt(w) X on the observed samples, P the residual projector and Z the
+    block indicators, the restricted response splits into components along the
+    eigenvectors of Z'PZ (predictor d^2 = eigenvalue, response (e'Z v)^2 / d^2 with
+    e = P y~) and a pure-error remainder (predictor 0), pooled into one component of
+    multiplicity mq - (number of nonzero d) and mean square. Returns d2, r2 and the
+    multiplicities wt, each (G, B + 1), and the fixed-effect rank.
     """
-    C, n, p = Xt.shape
-    gram = Xt.transpose(1, 2) @ Xt
+    G, n = yt.shape
+    p = design.shape[1]
+    B = Z.shape[1]
+    w = sw * sw
+    XX = (design[:, :, None] * design[:, None, :]).reshape(n, p * p)
+    if shared:
+        gram = (w[:1] @ XX).reshape(1, p, p)
+    else:
+        gram = (w @ XX).reshape(G, p, p)
     L, kept = chol_keep(gram, tol)
     inv = torch.cholesky_inverse(L) * (kept[:, :, None] & kept[:, None, :])
-    H = Xt @ inv @ Xt.transpose(1, 2)
-    P = torch.diag_embed(obs.to(Xt.dtype)) - H
-    PZ = P @ Zt
-    eye = torch.eye(n, dtype=Xt.dtype, device=Xt.device)
-    A = PZ @ PZ.transpose(1, 2) - (eye - P)
-    A = (A + A.transpose(1, 2)) / 2
-    lam, V = torch.linalg.eigh(A)
-    valid = lam > -0.5
-    r = (V.transpose(1, 2) @ yt[:, :, None])[:, :, 0]
-    d2 = torch.where(valid, lam, torch.zeros_like(lam))
-    return d2, torch.where(valid, r * r, torch.zeros_like(r)), valid, kept.sum(1)
+    beta = (inv @ ((sw * yt) @ design)[:, :, None])[:, :, 0]
+    e = yt - sw * (beta @ design.T)
+    rss = (e * e).sum(1)
+    sw0 = sw[:1] if shared else sw
+    ZX = (sw0 @ (Z[:, :, None] * design[:, None, :]).reshape(n, B * p)).reshape(-1, B, p)
+    cnt = obs[:1].to(yt.dtype) @ Z if shared else obs.to(yt.dtype) @ Z
+    ZPZ = torch.diag_embed(cnt) - ZX @ inv @ ZX.transpose(1, 2)
+    lam, V = torch.linalg.eigh((ZPZ + ZPZ.transpose(1, 2)) / 2)
+    real = lam > 1e-10 * lam.amax(1, keepdim=True).clamp(min=1)
+    rv = ((e @ Z)[:, None, :] @ V)[:, 0, :] if not shared else (e @ Z) @ V[0]
+    lam = lam.expand(G, B)
+    real = real.expand(G, B)
+    r2 = torch.where(real, rv * rv / torch.where(real, lam, torch.ones_like(lam)), torch.zeros_like(rv))
+    rank = kept.sum(1).expand(G)
+    nobs = obs.sum(1)
+    m0 = (nobs - rank - real.sum(1)).to(yt.dtype)
+    s0 = (rss - r2.sum(1)).clamp(min=0)
+    d2 = torch.cat([torch.where(real, lam, torch.zeros_like(lam)), torch.zeros(G, 1, dtype=yt.dtype, device=yt.device)], 1)
+    r2 = torch.cat([r2, (s0 / m0.clamp(min=1))[:, None]], 1)
+    wt = torch.cat([real.to(yt.dtype), m0.clamp(min=0)[:, None]], 1)
+    return d2, r2, wt, rank
 
 
 def _dupcor_genes(M, design, blk, nblocks, weights, chunk):
@@ -162,33 +185,16 @@ def _dupcor_genes(M, design, blk, nblocks, weights, chunk):
 
     shared = bool(obs.all()) and (weights is None or bool((weights == weights[:1]).all()))
     if shared:
-        # one residual-space basis shared by all genes
-        Xt = sw[0, :, None] * design
-        gram = Xt.T @ Xt
-        L, kept = chol_keep(gram[None])
-        inv = torch.cholesky_inverse(L)[0] * (kept[0][:, None] & kept[0][None, :])
-        P = torch.eye(n, dtype=M.dtype, device=M.device) - Xt @ inv @ Xt.T
-        PZ = P @ Z
-        A = PZ @ PZ.T - (torch.eye(n, dtype=M.dtype, device=M.device) - P)
-        lam, V = torch.linalg.eigh((A + A.T) / 2)
-        valid1 = lam > -0.5
-        r = yt @ V
-        r2 = torch.where(valid1, r * r, torch.zeros_like(r))
-        d2 = torch.where(valid1, lam, torch.zeros_like(lam)).expand(G, n)
-        valid = valid1.expand(G, n)
-        rank = kept.sum().expand(G)
+        d2, r2, wt, rank = _block_components(design, sw, yt, obs, Z, True)
     else:
-        d2s, r2s, vs, ranks = [], [], [], []
-        for s in range(0, G, chunk):
-            sl = slice(s, s + chunk)
-            out = _restricted_components(sw[sl, :, None] * design, obs[sl, :, None] * Z,
-                                         yt[sl], obs[sl])
-            d2s.append(out[0]); r2s.append(out[1]); vs.append(out[2]); ranks.append(out[3])
-        d2, r2, valid, rank = torch.cat(d2s), torch.cat(r2s), torch.cat(vs), torch.cat(ranks)
+        parts = [_block_components(design, sw[i:i + chunk], yt[i:i + chunk], obs[i:i + chunk], Z, False)
+                 for i in range(0, G, chunk)]
+        d2, r2, wt, rank = (torch.cat(t) for t in zip(*parts))
 
     mq = nobs - rank
     na = (nobs <= p + 2) | (nblk <= 1) | (nblk >= nobs - 1) | (mq == 0)
-    vf = valid.to(M.dtype)
+    valid = wt > 0
+    vf = wt
     mqf = mq.to(M.dtype).clamp(min=1)
     sd = (d2 * vf).sum(1)
     sy = (r2 * vf).sum(1)
@@ -211,7 +217,7 @@ def _dupcor_genes(M, design, blk, nblocks, weights, chunk):
     b1 = torch.where(restart, torch.zeros_like(b1), b1)
     if bool(refine.any()):
         idx = torch.nonzero(refine).flatten()
-        g0, g1, ok = _gamma_fit(d2[idx], r2[idx], valid[idx], b0[idx], b1[idx])
+        g0, g1, ok = _gamma_fit(d2[idx], r2[idx], wt[idx], b0[idx], b1[idx])
         b0[idx] = g0
         b1[idx] = g1
         bad = torch.zeros_like(na)
@@ -265,7 +271,7 @@ def duplicate_correlation(y, design=None, ndups=2, spacing=1, block=None, trim=0
         rhomin = 1 / (1 - max_block) + 0.01
 
     if chunk is None:
-        chunk = max(1, int(2e7 // (M.shape[1] ** 2)))
+        chunk = max(1, int(2e7 // (nb * nb + M.shape[1] * design.shape[1] * 4)))
     rho = _dupcor_genes(M, design, blk, nb, weights, chunk)
     rho = rho.clamp(min=rhomin, max=0.99)
     arho = torch.atanh(rho).cpu()
