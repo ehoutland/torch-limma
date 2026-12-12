@@ -11,7 +11,8 @@ def qr_fit(X, Y, tol=1e-7):
     falls below tol times its original norm, as in R's dqrdc2 (lm.fit). Rows
     of zeros (missing observations) are allowed. Returns a dict with
     coefficients (B, p, k; NaN for dropped columns), kept (B, p), rank (B,),
-    rss (B, k), unscaled (B, p, p; (R'R)^-1 over kept columns, zero elsewhere).
+    rss (B, k), unscaled (B, p, p; (R'R)^-1 over kept columns, zero elsewhere)
+    and qty (B, n, k; Q'Y, the effects).
     """
     A = X.clone()
     Yw = Y.clone()
@@ -60,4 +61,41 @@ def qr_fit(X, Y, tol=1e-7):
     unscaled = (Rinv @ Rinv.transpose(1, 2)) * mask
     resid_rows = rows[None, :] >= rank[:, None]
     rss = (Yw ** 2 * resid_rows[:, :, None]).sum(1)
+    return dict(coefficients=coef, kept=kept, rank=rank, rss=rss, unscaled=unscaled, qty=Yw)
+
+
+def wls_fit_genewise(X, Y, W, tol=1e-7):
+    """Per-gene weighted least squares with a shared design, via the normal equations.
+
+    X is (n, p), Y and W are (G, n) with W = 0 marking missing observations.
+    X'WX for all genes is a single GEMM against the column products of X, so no
+    (G, n, p) tensor is formed. A column-by-column Cholesky drops a column when
+    its residual norm orthogonal to the kept columns falls below tol times its
+    original norm, the same rule as dqrdc2. Returns the same dict as qr_fit
+    (without the batch's k dimension).
+    """
+    G, n = Y.shape
+    p = X.shape[1]
+    XX = (X[:, :, None] * X[:, None, :]).reshape(n, p * p)
+    gram = (W @ XX).reshape(G, p, p)
+    xty = (W * Y) @ X
+    orig = gram.diagonal(dim1=1, dim2=2).clamp(min=0).sqrt()
+    orig = torch.where(orig == 0, torch.ones_like(orig), orig)
+    L = torch.zeros_like(gram)
+    kept = torch.zeros(G, p, dtype=torch.bool, device=X.device)
+    for j in range(p):
+        for k in range(j):
+            val = (gram[:, j, k] - (L[:, j, :k] * L[:, k, :k]).sum(-1)) / L[:, k, k]
+            L[:, j, k] = torch.where(kept[:, k], val, torch.zeros_like(val))
+        s = gram[:, j, j] - (L[:, j, :j] ** 2).sum(-1)
+        keep = s.clamp(min=0).sqrt() >= tol * orig[:, j]
+        L[:, j, :j] *= keep[:, None]
+        L[:, j, j] = torch.where(keep, s.clamp(min=0).sqrt(), torch.ones_like(s))
+        kept[:, j] = keep
+    rank = kept.sum(1)
+    coef = torch.cholesky_solve((xty * kept)[:, :, None], L)[:, :, 0]
+    unscaled = torch.cholesky_inverse(L) * (kept[:, :, None] & kept[:, None, :])
+    resid = Y - (coef * kept) @ X.T
+    rss = (W * resid ** 2).sum(1)
+    coef = torch.where(kept, coef, torch.full_like(coef, float("nan")))
     return dict(coefficients=coef, kept=kept, rank=rank, rss=rss, unscaled=unscaled)

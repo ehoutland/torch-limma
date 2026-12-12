@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields, replace
 import numpy as np
 import torch
 
-from ._qr import qr_fit
+from ._qr import qr_fit, wls_fit_genewise
 
 DTYPE = torch.float64
 
@@ -100,25 +100,26 @@ def lm_fit(y, design=None, weights=None, genes=None, coef_names=None, device=Non
 
     obs = torch.isfinite(y)
     if bool(obs.all()) and (weights is None or array_weights):
-        # One QR shared by all genes
+        # One QR shared by all genes: factor the design once (Y = I gives the
+        # coefficient map R^-1 Q' and Q'), then two GEMMs fit every gene.
         sw = torch.ones(n, dtype=DTYPE, device=y.device) if weights is None else weights[0].sqrt()
-        out = qr_fit((design * sw[:, None])[None], (y * sw).T[None])
+        out = qr_fit((design * sw[:, None])[None], torch.eye(n, dtype=DTYPE, device=y.device)[None])
         rank = int(out["rank"][0])
-        coef = out["coefficients"][0].T
+        ysw = y * sw
+        coef = ysw @ out["coefficients"][0].T
+        rss = ((ysw @ out["qty"][0][rank:].T) ** 2).sum(1)
         df = torch.full((G,), float(n - rank), dtype=DTYPE, device=y.device)
-        rss = out["rss"][0]
         kept = out["kept"][0]
         su = out["unscaled"][0].diagonal().sqrt()
         su = torch.where(kept, su, torch.full_like(su, float("nan"))).expand(G, p).clone()
         qr_design = out
     else:
-        # Genewise QR: zero out missing observations
-        sw = obs.to(DTYPE) if weights is None else torch.where(obs, weights, torch.zeros_like(weights)).sqrt()
-        y0 = torch.where(obs, y, torch.zeros_like(y)) * sw
-        out = qr_fit(design[None] * sw[:, :, None], y0[:, :, None])
-        coef = out["coefficients"][:, :, 0]
+        # Genewise fits: missing observations get zero weight
+        w0 = obs.to(DTYPE) if weights is None else torch.where(obs, weights, torch.zeros_like(weights))
+        out = wls_fit_genewise(design, torch.where(obs, y, torch.zeros_like(y)), w0)
+        coef = out["coefficients"]
         df = (obs.sum(1) - out["rank"]).to(DTYPE)
-        rss = out["rss"][:, 0]
+        rss = out["rss"]
         su = out["unscaled"].diagonal(dim1=1, dim2=2).sqrt()
         su = torch.where(out["kept"], su, torch.full_like(su, float("nan")))
         qr_design = qr_fit(design[None], torch.zeros(1, n, 1, dtype=DTYPE, device=y.device))
