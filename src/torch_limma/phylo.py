@@ -30,17 +30,6 @@ from .lmfit import DTYPE, as_tensor
 LOG2PI = math.log(2 * math.pi)
 
 
-def sample_cov_from_species(C_species, species_of_sample):
-    """BM covariance among samples from the species-level covariance.
-
-    C_species is (S, S); species_of_sample gives each sample's species index.
-    Replicates of a species share its whole root-to-tip path.
-    """
-    C = as_tensor(C_species)
-    idx = torch.as_tensor(np.asarray(species_of_sample), dtype=torch.long)
-    return C[idx][:, idx]
-
-
 def phylode_bounds(C):
     """phyloDE's defaults: alpha bounds from relative half-lives 1e-4..1e4 of the tree
     height (capped for underflow), and sigma2_error >= sqrt(eps) * height."""
