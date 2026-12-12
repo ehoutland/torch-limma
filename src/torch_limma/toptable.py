@@ -80,7 +80,8 @@ def _top_table_f(fit, coef, ids, names, number, adjust_method, sort_by, p_value,
         cov = _np(fit.cov_coefficients)
         if cov.shape[0] != fit.coefficients.shape[1]:
             raise ValueError("cannot subset coefficients of a rank-deficient fit")
-        Fs, df1 = f_stat(_np(fit.t)[:, coef], cov[np.ix_(coef, coef)])
+        Fs, df1 = f_stat(fit.t[:, coef], cov[np.ix_(coef, coef)])
+        Fs = _np(Fs)
         df2 = np.asarray(_np(fit.df_residual) + fit.df_prior if np.isscalar(fit.df_prior)
                          else _np(fit.df_residual) + _np(fit.df_prior))
         Fp = R.pchisq(df1 * Fs, df1, lower=False) if df2.flat[0] > 1e6 else R.pf(Fs, df1, df2, lower=False)

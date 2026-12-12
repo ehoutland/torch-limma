@@ -6,11 +6,24 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from . import _rstats as R
 from .ebayes import _np
 from .lmfit import DTYPE, as_tensor, lm_fit
 from .lowess import lowess
 from .squeeze import choose_lowess_span
+
+
+def _interp_rule2(x, y, xout):
+    """approxfun(x, y, rule=2, ties=mean) evaluated on a tensor, on its device."""
+    ux, inv = np.unique(x, return_inverse=True)
+    uy = np.bincount(inv, weights=y) / np.bincount(inv)
+    ux = torch.as_tensor(ux, dtype=DTYPE, device=xout.device)
+    uy = torch.as_tensor(uy, dtype=DTYPE, device=xout.device)
+    if ux.numel() == 1:
+        return torch.full_like(xout, float(uy[0]))
+    xc = xout.clamp(ux[0], ux[-1])
+    i = torch.searchsorted(ux, xc.contiguous(), right=True).clamp(1, ux.numel() - 1)
+    x0, x1, y0, y1 = ux[i - 1], ux[i], uy[i - 1], uy[i]
+    return y0 + (y1 - y0) * (xc - x0) / (x1 - x0)
 
 
 @dataclass
@@ -55,7 +68,6 @@ def voom(counts, design=None, lib_size=None, span=0.5, adaptive_span=True, devic
     est = fit.pivot[:fit.rank]
     fitted = fit.coefficients[:, est] @ design[:, est].T
     fitted_logcount = torch.log2(1e-6 * 2 ** fitted * (lib_size[None, :] + 1))
-    trend = R.approx_rule2_mean(lx, ly, _np(fitted_logcount))
-    w = 1 / torch.as_tensor(trend, dtype=DTYPE, device=counts.device) ** 4
+    w = 1 / _interp_rule2(lx, ly, fitted_logcount) ** 4
     return EList(E=y, weights=w, design=design, lib_size=lib_size,
                  span=span if adaptive_span else None, voom_xy=(sx, sy), voom_line=(lx, ly))

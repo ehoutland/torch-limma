@@ -49,16 +49,20 @@ def trigamma_inverse(x):
 # ---------------------------------------------------------------- distributions
 
 def pt(q, df, lower=True, log=False):
+    """R pt(), including its normal approximation for df > 4e5."""
     q, df = np.broadcast_arrays(np.asarray(q, float), np.asarray(df, float))
-    fin = np.isfinite(df)
-    dfs = np.where(fin, df, 1.0)
+    big = ~(df <= 4e5)
+    dfs = np.where(big, 1.0, df)
+    z = q.copy()
+    val = 1 / (4 * df[big])
+    z[big] = q[big] * (1 - val) / np.sqrt(1 + q[big] ** 2 * 2 * val)
     if log:
-        out = np.where(fin, stats.t.logcdf(q, dfs) if lower else stats.t.logsf(q, dfs),
-                       stats.norm.logcdf(q) if lower else stats.norm.logsf(q))
+        exact = stats.t.logcdf(q, dfs) if lower else stats.t.logsf(q, dfs)
+        approx = stats.norm.logcdf(z) if lower else stats.norm.logsf(z)
     else:
-        out = np.where(fin, stats.t.cdf(q, dfs) if lower else stats.t.sf(q, dfs),
-                       stats.norm.cdf(q) if lower else stats.norm.sf(q))
-    return out
+        exact = stats.t.cdf(q, dfs) if lower else stats.t.sf(q, dfs)
+        approx = stats.norm.cdf(z) if lower else stats.norm.sf(z)
+    return np.where(big, approx, exact)
 
 
 def qt(p, df, lower=True, log=False):
