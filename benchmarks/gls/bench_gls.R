@@ -47,7 +47,8 @@ for (k in which(as.logical(manifest$run_r))) {
       tt <- seq_len(m$samples)
       out <- vapply(seq_len(nrow(y)), function(i) {
         d <- data.frame(yi = y[i, ], x1 = design[, 2], x2 = design[, 3], idx = tt)
-        g <- gls(yi ~ x1 + x2, data = d, correlation = corAR1(form = ~ idx), method = "REML")
+        g <- gls(yi ~ x1 + x2, data = d, correlation = corAR1(form = ~ idx), method = "REML",
+                 control = glsControl(returnObject = TRUE))  # keep nlme's fit when nlminb stops early
         coef(g$modelStruct$corStruct, unconstrained = FALSE)
       }, numeric(1))
       t1 <- t2 <- t3 <- proc.time()[["elapsed"]]
@@ -57,8 +58,8 @@ for (k in which(as.logical(manifest$run_r))) {
   }
   writeBin(as.vector(out), file.path(datadir, paste0("out_", m$id, ".bin")))
   cat(m$id, rows[[length(rows)]]$total, "\n")
+  res <- do.call(rbind, rows)
+  res$impl <- ifelse(grepl("^phylo", res$id), sprintf("R phyloDE (%d cores)", nthreads),
+                     ifelse(grepl("^ar1", res$id), "R nlme (1 thread)", sprintf("R limma (%d threads)", nthreads)))
+  write.csv(res, outfile, row.names = FALSE)  # after every dataset, so a failure keeps what ran
 }
-res <- do.call(rbind, rows)
-res$impl <- ifelse(grepl("^phylo", res$id), sprintf("R phyloDE (%d cores)", nthreads),
-                   ifelse(grepl("^ar1", res$id), "R nlme (1 thread)", sprintf("R limma (%d threads)", nthreads)))
-write.csv(res, outfile, row.names = FALSE)
