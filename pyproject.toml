@@ -7,7 +7,7 @@ name = "torch-limma"
 version = "0.0.1"
 description = "limma reimplemented in PyTorch, including GLS with general covariance structures"
 requires-python = ">=3.10"
-dependencies = ["torch", "numpy", "scipy"]
+dependencies = ["torch", "numpy", "scipy", "pandas"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
