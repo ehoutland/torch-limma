@@ -99,22 +99,30 @@ def _species_objective(st, K_fn, u_s):
     return f
 
 
-def _box_newton(f, u0, lo, hi, max_iter=200, gtol=1e-9, dtol=1e-12):
-    """Minimise f(u, genes) (one value per gene) over boxes lo <= u <= hi per gene, by projected Newton.
+def _box_newton(f, u0, lo, hi, genes=None, max_iter=200, gtol=1e-9, dtol=1e-12, max_halvings=40):
+    """Minimise f(u, genes) (one value per row) over boxes lo <= u <= hi per row, by projected Newton.
 
-    Exact gradient and Hessian by autograd; the Hessian of the free coordinates is
-    shifted to be positive definite; backtracking (Armijo) line search on the
-    projected path. Returns u and the objective at u.
+    Row b of u0 is a start for gene genes[b] (default: row b is gene b), so several
+    starts per gene run as one batch. Exact gradient and Hessian by autograd; the
+    Hessian of the free coordinates is shifted to be positive definite; Armijo
+    backtracking on the projected path. The backtracking tries the full step first
+    and then the halvings in runs of 8 per objective call, so an iteration rarely costs
+    more than two calls: the sequential call count, not the arithmetic,
+    is what bounds the time on a GPU. Returns u, the objective at u, and sigma^2.
     """
     u = u0.clone()
-    G, k = u.shape
-    active = torch.ones(G, dtype=torch.bool, device=u.device)
+    B, k = u.shape
+    dev = u.device
+    genes = torch.arange(B, device=dev) if genes is None else genes
+    active = torch.ones(B, dtype=torch.bool, device=dev)
+    halv = 0.5 ** torch.arange(1, max_halvings, dtype=u.dtype, device=dev)
     for _ in range(max_iter):
         idx = torch.nonzero(active).flatten()
         if idx.numel() == 0:
             break
+        gi = genes[idx]
         ua = u[idx].clone().requires_grad_(True)
-        fa = f(ua, idx)[0]
+        fa = f(ua, gi)[0]
         g = torch.autograd.grad(fa.sum(), ua, create_graph=True)[0]
         H = torch.stack([torch.autograd.grad(g[:, j].sum(), ua, retain_graph=True)[0]
                          for j in range(k)], 1).detach()
@@ -136,35 +144,59 @@ def _box_newton(f, u0, lo, hi, max_iter=200, gtol=1e-9, dtol=1e-12):
         shift = torch.where(ev[:, 0] > 1e-8 * ev.abs().amax(1).clamp(min=1e-300),
                             torch.zeros_like(ev[:, 0]),
                             ev[:, 0].neg().clamp(min=0) + 1e-3 * (1 + pg.abs().amax(1)))
-        Hf = Hf + shift[:, None, None] * torch.eye(k, dtype=H.dtype, device=H.device)
+        Hf = Hf + shift[:, None, None] * torch.eye(k, dtype=H.dtype, device=dev)
         d = -torch.linalg.solve(Hf, pg[:, :, None])[:, :, 0]
         d = d * torch.clamp(5 / d.abs().amax(1).clamp(min=1e-300), max=1)[:, None]
         # Newton decrement: predicted decrease of f is about -g.d / 2
         done |= -(pg * d).sum(1) < dtol
-        t = torch.ones(idx.numel(), dtype=u.dtype, device=u.device)
-        searching = ~done
-        unew = ua.clone()
-        fnew = fa.clone()
-        for _ls in range(40):
-            sidx = torch.nonzero(searching).flatten()
-            if sidx.numel() == 0:
+
+        def armijo(cand, rows):
+            fc = f(cand, gi[rows])[0].detach()
+            return fc, torch.isfinite(fc) & (fc <= fa[rows] + 1e-4 * (g[rows] * (cand - ua[rows])).sum(1))
+
+        unew, fnew = ua.clone(), fa.clone()
+        accepted = torch.zeros_like(done)
+        s1 = torch.nonzero(~done).flatten()
+        cand = torch.minimum(torch.maximum(ua[s1] + d[s1], lo_a[s1]), hi_a[s1])
+        fc, ok = armijo(cand, s1)
+        unew[s1[ok]], fnew[s1[ok]] = cand[ok], fc[ok]
+        accepted[s1[ok]] = True
+        # halvings in runs of 8: most rejected steps settle within the first run
+        s2 = s1[~ok]
+        for h0 in range(0, halv.numel(), 8):
+            if s2.numel() == 0:
                 break
-            cand = torch.minimum(torch.maximum(ua[sidx] + t[sidx, None] * d[sidx], lo_a[sidx]), hi_a[sidx])
-            fc = f(cand, idx[sidx])[0].detach()
-            ok = torch.isfinite(fc) & (fc <= fa[sidx] + 1e-4 * (g[sidx] * (cand - ua[sidx])).sum(1))
-            acc = sidx[ok]
-            unew[acc] = cand[ok]
-            fnew[acc] = fc[ok]
-            searching[acc] = False
-            t[sidx[~ok]] /= 2
-        moved = ~done & ~searching
-        stalled = ~done & searching
+            hv = halv[h0:h0 + 8]
+            J = hv.numel()
+            cand = ua[s2, None] + hv[None, :, None] * d[s2, None]
+            cand = torch.minimum(torch.maximum(cand, lo_a[s2, None]), hi_a[s2, None]).reshape(-1, k)
+            fc, ok = armijo(cand, s2.repeat_interleave(J))
+            ok, fc, cand = ok.reshape(-1, J), fc.reshape(-1, J), cand.reshape(-1, J, k)
+            first = torch.argmax(ok.to(torch.int8), 1)  # first acceptable halving
+            hit = ok.any(1)
+            r = torch.arange(s2.numel(), device=dev)
+            unew[s2[hit]], fnew[s2[hit]] = cand[r, first][hit], fc[r, first][hit]
+            accepted[s2[hit]] = True
+            s2 = s2[~hit]
+        moved = ~done & accepted
+        stalled = ~done & ~accepted
         small = moved & ((unew - ua).abs().amax(1) < 1e-12)
         u[idx] = torch.where(moved[:, None], unew, ua)
         finished = done | stalled | small
         active[idx[finished]] = False
-    fu, s2 = f(u, torch.arange(G, device=u.device))
+    fu, s2 = f(u, genes)
     return u, fu.detach(), s2.detach()
+
+
+def _multistart(f, starts, lo, hi):
+    """_box_newton from every start at once; per gene, the best result (first start on ties)."""
+    m = len(starts)
+    G = starts[0].shape[0]
+    genes = torch.arange(G, device=starts[0].device).repeat(m)
+    u, fu, s2 = _box_newton(f, torch.cat(starts), lo.repeat(m, 1), hi.repeat(m, 1), genes=genes)
+    best = torch.argmin(fu.reshape(m, G), 0)
+    r = torch.arange(G, device=u.device)
+    return u.reshape(m, G, -1)[best, r], fu.reshape(m, G)[best, r], s2.reshape(m, G)[best, r]
 
 
 def _grid_starts(f, u0, lo, hi, n, m):
@@ -227,16 +259,7 @@ def phylo_reml(y, design, C, species=None, model="BM", bounds=None, start=None, 
         raise ValueError("model must be 'BM' or 'OUfixedRoot'")
     lo, hi = lo.to(Y.device).expand(G, -1), hi.to(Y.device).expand(G, -1)
     u0 = torch.minimum(torch.maximum(u0.to(Y.device).expand(G, -1), lo), hi)
-    u, n2llh, s2 = None, None, None
-    for start_u in _grid_starts(f, u0, lo[0], hi[0], grid, starts):
-        ui, fi, si = _box_newton(f, start_u, lo, hi)
-        if u is None:
-            u, n2llh, s2 = ui, fi, si
-        else:
-            better = fi < n2llh
-            u = torch.where(better[:, None], ui, u)
-            n2llh = torch.where(better, fi, n2llh)
-            s2 = torch.where(better, si, s2)
+    u, n2llh, s2 = _multistart(f, _grid_starts(f, u0, lo[0], hi[0], grid, starts), lo, hi)
     out = dict(n2llh=n2llh)
     if model == "BM":
         out.update(sigma2=s2, sigma2_error=torch.exp(u[:, 0]) * s2)
@@ -372,15 +395,7 @@ def ar1_reml(y, design, positions=None, device=None, grid=60):
     lo = torch.full((G, 1), -10.0, dtype=DTYPE, device=Y.device)
     hi = torch.full((G, 1), 10.0, dtype=DTYPE, device=Y.device)
     u0 = torch.zeros(G, 1, dtype=DTYPE, device=Y.device)
-    u, n2llh, s2 = None, None, None
-    for start_u in _grid_starts(f, u0, lo[0], hi[0], grid, 2):
-        ui, fi, si = _box_newton(f, start_u, lo, hi)
-        if u is None:
-            u, n2llh, s2 = ui, fi, si
-        else:
-            better = fi < n2llh
-            u, n2llh, s2 = (torch.where(better[:, None], ui, u), torch.where(better, fi, n2llh),
-                            torch.where(better, si, s2))
+    u, n2llh, s2 = _multistart(f, _grid_starts(f, u0, lo[0], hi[0], grid, 2), lo, hi)
     phi = torch.tanh(u[:, 0])
     Xw, yw, _ = terms(phi, torch.arange(G, device=Y.device))
     inv = torch.linalg.inv(Xw.transpose(1, 2) @ Xw)

@@ -87,41 +87,57 @@ def _gamma_fit(d, y, wt, b0, b1):
         db0 = torch.zeros_like(b0)
         db1 = torch.zeros_like(b1)
         stop = torch.zeros(G, dtype=torch.bool, device=d.device)
-        # Levenberg backtracking; a few genes can need dozens of doublings, so each pass
-        # evaluates only the genes still searching
+        # Levenberg backtracking: the damping doubles until the deviance does not increase.
+        # Some genes need dozens of doublings, so after the first try each pass tries a run
+        # of doublings at once for the genes still searching, and takes per gene the first that settles
+        # (as the one-at-a-time C loop would): a singular system, an accepted step, or
+        # giving up. This keeps the number of sequential passes small.
+        m = d.shape[1]
+        first_pass = True
         while True:
             si = torch.nonzero(searching).flatten()
             if si.numel() == 0:
                 break
-            lev[si] += 1
-            aa = a[si] + lam[si]
-            cc = c[si] + lam[si]
-            bs, s0s, s1s = b[si], s0[si], s1[si]
+            # most genes take the first damping, so try it alone before batching doublings
+            J = 1 if first_pass else int(max(1, min(64, 2e7 // (si.numel() * m))))
+            first_pass = False
+            lamj = lam[si, None] * 2.0 ** torch.arange(J, dtype=lam.dtype, device=lam.device)
+            aa = a[si, None] + lamj
+            cc = c[si, None] + lamj
+            bs, s0s, s1s = b[si, None], s0[si, None], s1[si, None]
             det = aa * cc - bs * bs
             detbad = (det <= 0) | ~torch.isfinite(det)
-            ok[si[detbad]] = False
-            active[si[detbad]] = False
-            si, aa, cc, bs, s0s, s1s, det = (si[~detbad], aa[~detbad], cc[~detbad], bs[~detbad],
-                                            s0s[~detbad], s1s[~detbad], det[~detbad])
-            searching[:] = False
-            c0 = (cc * s0s - bs * s1s) / det
-            c1 = (aa * s1s - bs * s0s) / det
-            nb0 = b0_old[si] + c0
-            nb1 = b1_old[si] + c1
-            nmu = nb0[:, None] + nb1[:, None] * d[si]
-            ndev = _gamma_dev(y[si], nmu, wt[si])
-            accept = (ndev <= dev_old[si]) | (ndev / maxmu[si] < 1e-15)
-            acc = si[accept]
-            b0[acc], b1[acc], mu[acc], dev[acc] = nb0[accept], nb1[accept], nmu[accept], ndev[accept]
-            db0[acc], db1[acc] = c0[accept], c1[accept]
-            rej = si[~accept]
-            give_up = lam[rej] / maxinfo[rej] > 1e15
+            sdet = torch.where(detbad, torch.ones_like(det), det)
+            c0 = (cc * s0s - bs * s1s) / sdet
+            c1 = (aa * s1s - bs * s0s) / sdet
+            nb0 = b0_old[si, None] + c0
+            nb1 = b1_old[si, None] + c1
+            nmu = nb0[:, :, None] + nb1[:, :, None] * d[si, None, :]
+            ndev = _gamma_dev(y[si, None, :].expand(-1, J, -1).reshape(-1, m), nmu.reshape(-1, m),
+                              wt[si, None, :].expand(-1, J, -1).reshape(-1, m)).reshape(-1, J)
+            accept = ~detbad & ((ndev <= dev_old[si, None]) | (ndev / maxmu[si, None] < 1e-15))
+            give_up = ~detbad & ~accept & (lamj / maxinfo[si, None] > 1e15)
+            event = detbad | accept | give_up
+            hit = event.any(1)
+            j = torch.argmax(event.to(torch.int8), 1)
+            r = torch.arange(si.numel(), device=si.device)
+            lev[si] += torch.where(hit, j + 1, torch.full_like(j, J))
+            lam[si] = torch.where(hit, lamj[r, j], lamj[:, -1] * 2)
+            bad_j, acc_j, gu_j = detbad[r, j] & hit, accept[r, j] & hit, give_up[r, j] & hit
+            fail = si[bad_j]
+            ok[fail] = False
+            active[fail] = False
+            acc = si[acc_j]
+            ja = j[acc_j]
+            ra = r[acc_j]
+            b0[acc], b1[acc], mu[acc], dev[acc] = nb0[ra, ja], nb1[ra, ja], nmu[ra, ja], ndev[ra, ja]
+            db0[acc], db1[acc] = c0[ra, ja], c1[ra, ja]
             # give up: keep the old estimates and report success
-            active[rej[give_up]] = False
-            stop[rej[give_up]] = True
-            more = rej[~give_up]
-            lam[more] = lam[more] * 2
-            searching[more] = True
+            gu = si[gu_j]
+            active[gu] = False
+            stop[gu] = True
+            searching[:] = False
+            searching[si[~hit]] = True
         accepted = active & ~stop
         done = accepted & (lam / maxinfo > 1e15)
         active &= ~done
