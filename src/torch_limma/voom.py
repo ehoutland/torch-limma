@@ -14,10 +14,10 @@ from .squeeze import choose_lowess_span
 
 def _interp_rule2(x, y, xout):
     """approxfun(x, y, rule=2, ties=mean) evaluated on a tensor, on its device."""
-    ux, inv = np.unique(x, return_inverse=True)
-    uy = np.bincount(inv, weights=y) / np.bincount(inv)
-    ux = torch.as_tensor(ux, dtype=DTYPE, device=xout.device)
-    uy = torch.as_tensor(uy, dtype=DTYPE, device=xout.device)
+    x = torch.as_tensor(x, dtype=DTYPE, device=xout.device)
+    y = torch.as_tensor(y, dtype=DTYPE, device=xout.device)
+    ux, inv = torch.unique(x, sorted=True, return_inverse=True)
+    uy = torch.zeros_like(ux).index_add_(0, inv, y) / torch.bincount(inv, minlength=ux.numel()).to(DTYPE)
     if ux.numel() == 1:
         return torch.full_like(xout, float(uy[0]))
     xc = xout.clamp(ux[0], ux[-1])
@@ -59,9 +59,9 @@ def voom(counts, design=None, lib_size=None, span=0.5, adaptive_span=True, devic
     if int((fit.df_residual > 0).sum()) < 2:
         raise ValueError("The experimental design has insufficient replication to estimate a trend")
 
-    sx = _np(fit.amean) + np.mean(np.log2(_np(lib_size) + 1)) - math.log2(1e6)
-    sy = np.sqrt(_np(fit.sigma))
-    nonzero = _np(counts.sum(1)) != 0
+    sx = fit.amean + float(np.mean(np.log2(_np(lib_size) + 1))) - math.log2(1e6)
+    sy = fit.sigma.sqrt()
+    nonzero = counts.sum(1) != 0
     sx, sy = sx[nonzero], sy[nonzero]
     lx, ly = lowess(sx, sy, f=span)
 

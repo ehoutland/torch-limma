@@ -79,3 +79,24 @@ def test_phylo_ou_likelihood():
     Cs, species = split_replicates(inp["C"])
     fits = phylo_reml(y[:2000], inp["design"], Cs, species, "OUfixedRoot")
     assert np.all(-fits["n2llh"].numpy() / 2 >= np.asarray(out["logLik"])[:2000] - 1e-5)
+
+
+def test_ar1_positions_with_gaps():
+    """Unsorted positions with gaps: the O(n) Markov whitening gives the dense REML likelihood."""
+    rng = np.random.default_rng(5)
+    pos = np.array([3, 0, 1, 7, 8, 12, 4, 5, 9, 15])
+    n = pos.size
+    X = np.column_stack([np.ones(n), pos])
+    y = rng.standard_normal((40, n))
+    fit = ar1_reml(y, X, positions=pos)
+    for i in range(0, 40, 7):
+        phi = float(fit["phi"][i])
+        V = phi ** np.abs(pos[:, None] - pos[None, :])
+        Vi = np.linalg.inv(V)
+        XtX = X.T @ Vi @ X
+        b = np.linalg.solve(XtX, X.T @ Vi @ y[i])
+        r = y[i] - X @ b
+        s2 = r @ Vi @ r / (n - 2)
+        n2 = (n - 2) * (np.log(2 * np.pi) + 1 + np.log(s2)) + np.linalg.slogdet(V)[1] + np.linalg.slogdet(XtX)[1]
+        assert abs(float(fit["logLik"][i]) + n2 / 2) < 1e-8
+        assert np.allclose(fit["coefficients"][i].numpy(), b, atol=1e-8)

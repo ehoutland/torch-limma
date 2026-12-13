@@ -1,0 +1,6 @@
+case,version,seconds
+"lowess (voom trend), 200k points",branch,1.1014318449997518
+"weightedLowess (eBayes trend with NAs), 200k points",branch,0.23659698299979937
+"duplicateCorrelation, 5% NA, 50k x 16",branch,0.670649073000277
+"duplicateCorrelation, 5% NA, 50k x 48",branch,1.5786805440002354
+"AR(1) REML, 50k x 40",branch,24.566534069000227

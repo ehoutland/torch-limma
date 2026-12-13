@@ -1,7 +1,7 @@
 __version__ = "0.0.1"
 
 from .dupcor import duplicate_correlation
-from .phylo import ar1_reml, phylo_reml, phylode_consensus, split_replicates
+from .phylo import ar1_reml, phylo_eb, phylo_eb_pvalues, phylo_reml, phylode_consensus, split_replicates
 from .contrasts import contrasts_fit
 from .ebayes import ebayes
 from .lmfit import MArrayLM, lm_fit

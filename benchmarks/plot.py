@@ -25,7 +25,7 @@ plt.rcParams.update({"font.size": 9, "axes.edgecolor": INK2, "axes.labelcolor": 
                      "text.color": INK})
 
 
-def load(specs):
+def load_specs(specs):
     frames = []
     for spec in specs:
         path, _, label = spec.partition("=")
@@ -33,7 +33,11 @@ def load(specs):
         if label:
             df["impl"] = label
         frames.append(df)
-    res = pd.concat(frames, ignore_index=True)
+    return pd.concat(frames, ignore_index=True)
+
+
+def load(specs):
+    res = load_specs(specs)
     res["size"] = res["id"].str.split("_").str[1].astype(int)  # nominal genes (voom filters a few)
     return res
 
@@ -76,8 +80,9 @@ def stage_figure(med, impls, out):
     d = med[(med.samples == n) & (med["size"] == size)]
     scens = [s for s in SCEN if s in set(d.scenario)]
     stage_colors = dict(zip(STAGES, SERIES[:4]))
-    fig, axes = plt.subplots(1, len(scens), figsize=(3.4 * len(scens), 0.45 * len(impls) + 1.4), sharey=True)
-    for ax, s in zip(axes, scens):
+    fig, axes = plt.subplots(1, len(scens), figsize=(3.4 * len(scens), 0.45 * len(impls) + 1.4), sharey=True,
+                             squeeze=False)
+    for ax, s in zip(axes[0], scens):
         ds = d[d.scenario == s].set_index("impl").reindex(impls)
         left = pd.Series(0.0, index=ds.index)
         for st in STAGES:
@@ -121,7 +126,8 @@ def main():
     stage_figure(med, impls, out)
 
     ref = med[med.impl == "R limma (1 thread)"].set_index(["scenario", "size", "samples"])["total"]
-    med["speedup_vs_R_1thread"] = med.apply(lambda r: ref.get((r.scenario, r["size"], r.samples)) / r.total, axis=1)
+    med["speedup_vs_R_1thread"] = med.apply(lambda r: ref.get((r.scenario, r["size"], r.samples), float("nan"))
+                                            / r.total, axis=1)
     med.sort_values(["scenario", "samples", "size", "impl"]).to_csv(os.path.join(out, "summary.csv"), index=False,
                                                                      float_format="%.4g")
     wide = med.pivot_table(index=["scenario", "size", "samples"], columns="impl", values="total")[impls]

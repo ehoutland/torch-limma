@@ -1,4 +1,6 @@
+import numpy as np
 import pytest
+import torch
 from _compare import assert_close, assert_fit_matches
 from fixtures import load_fixture
 
@@ -47,3 +49,18 @@ def test_lowess(case, kw):
     x, y = lowess(lx["inputs"]["x"], lx["inputs"]["y"], **kw)
     assert_close(x, lx["outputs"][case]["x"])
     assert_close(y, lx["outputs"][case]["y"])
+
+
+def test_vectorised_clowess_matches_loop():
+    """The vectorised clowess (used on GPU) equals the loop version, with ties and robustness steps."""
+    import importlib
+
+    lw = importlib.import_module("torch_limma.lowess")
+    rng = np.random.default_rng(11)
+    for n, f, digits in [(50, 2 / 3, 1), (3000, 0.5, 2), (20000, 0.3, 6)]:
+        x = np.sort(np.round(rng.normal(5, 2, n), digits))
+        y = np.sqrt(np.abs(rng.normal(1, 0.3, n))) + 0.05 * x
+        delta = 0.01 * (x[-1] - x[0])
+        ref = lw._clowess_loop(x, y, f, 3, delta)
+        vec = lw.clowess(torch.as_tensor(x), torch.as_tensor(y), f, 3, delta).numpy()
+        assert np.abs(vec - ref).max() < 1e-12

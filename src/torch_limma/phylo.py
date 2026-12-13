@@ -99,22 +99,56 @@ def _species_objective(st, K_fn, u_s):
     return f
 
 
-def _box_newton(f, u0, lo, hi, max_iter=200, gtol=1e-9, dtol=1e-12):
-    """Minimise f(u, genes) (one value per gene) over boxes lo <= u <= hi per gene, by projected Newton.
+def _small_sym_eig_solve(H, g):
+    """Smallest and largest-magnitude eigenvalues of symmetric H (B, k, k), and a function
+    solving (H + shift I) x = g. Closed forms for k <= 2: batched eigh/solve go to cuSOLVER,
+    whose workspace for hundreds of thousands of tiny matrices can exceed GPU memory."""
+    k = H.shape[-1]
+    if k == 1:
+        ev = H[:, :, 0]
+        return ev[:, 0], ev.abs()[:, 0], lambda sh: g / (H[:, 0, 0] + sh)[:, None]
+    if k == 2:
+        a, b, c = H[:, 0, 0], H[:, 0, 1], H[:, 1, 1]
+        m = (a + c) / 2
+        r = torch.sqrt(((a - c) / 2) ** 2 + b * b)
+        ev_min, ev_max = m - r, m + r
 
-    Exact gradient and Hessian by autograd; the Hessian of the free coordinates is
-    shifted to be positive definite; backtracking (Armijo) line search on the
-    projected path. Returns u and the objective at u.
+        def solve(sh):
+            aa, cc = a + sh, c + sh
+            det = aa * cc - b * b
+            return torch.stack([(cc * g[:, 0] - b * g[:, 1]) / det, (aa * g[:, 1] - b * g[:, 0]) / det], 1)
+
+        return ev_min, torch.maximum(ev_min.abs(), ev_max.abs()), solve
+    ev = torch.linalg.eigvalsh(H)
+    eye = torch.eye(k, dtype=H.dtype, device=H.device)
+    return ev[:, 0], ev.abs().amax(1), \
+        lambda sh: torch.linalg.solve(H + sh[:, None, None] * eye, g[:, :, None])[:, :, 0]
+
+
+def _box_newton(f, u0, lo, hi, genes=None, max_iter=200, gtol=1e-9, dtol=1e-12, max_halvings=40):
+    """Minimise f(u, genes) (one value per row) over boxes lo <= u <= hi per row, by projected Newton.
+
+    Row b of u0 is a start for gene genes[b] (default: row b is gene b), so several
+    starts per gene run as one batch. Exact gradient and Hessian by autograd; the
+    Hessian of the free coordinates is shifted to be positive definite; Armijo
+    backtracking on the projected path. The backtracking tries the full step first
+    and then the halvings in runs of 8 per objective call, so an iteration rarely costs
+    more than two calls: the sequential call count, not the arithmetic,
+    is what bounds the time on a GPU. Returns u, the objective at u, and sigma^2.
     """
     u = u0.clone()
-    G, k = u.shape
-    active = torch.ones(G, dtype=torch.bool, device=u.device)
+    B, k = u.shape
+    dev = u.device
+    genes = torch.arange(B, device=dev) if genes is None else genes
+    active = torch.ones(B, dtype=torch.bool, device=dev)
+    halv = 0.5 ** torch.arange(1, max_halvings, dtype=u.dtype, device=dev)
     for _ in range(max_iter):
         idx = torch.nonzero(active).flatten()
         if idx.numel() == 0:
             break
+        gi = genes[idx]
         ua = u[idx].clone().requires_grad_(True)
-        fa = f(ua, idx)[0]
+        fa = f(ua, gi)[0]
         g = torch.autograd.grad(fa.sum(), ua, create_graph=True)[0]
         H = torch.stack([torch.autograd.grad(g[:, j].sum(), ua, retain_graph=True)[0]
                          for j in range(k)], 1).detach()
@@ -130,41 +164,63 @@ def _box_newton(f, u0, lo, hi, max_iter=200, gtol=1e-9, dtol=1e-12):
         # Newton direction on free coordinates
         ff = free[:, :, None] & free[:, None, :]
         Hf = torch.where(ff, H, torch.zeros_like(H)) + torch.diag_embed((~free).to(H.dtype))
-        ev = torch.linalg.eigvalsh(Hf)
+        ev_min, ev_abs, solve = _small_sym_eig_solve(Hf, pg)
         # indefinite or near-singular Hessian: Levenberg shift, and cap the step at
         # 5 log-units so the line search starts from a sensible trial point
-        shift = torch.where(ev[:, 0] > 1e-8 * ev.abs().amax(1).clamp(min=1e-300),
-                            torch.zeros_like(ev[:, 0]),
-                            ev[:, 0].neg().clamp(min=0) + 1e-3 * (1 + pg.abs().amax(1)))
-        Hf = Hf + shift[:, None, None] * torch.eye(k, dtype=H.dtype, device=H.device)
-        d = -torch.linalg.solve(Hf, pg[:, :, None])[:, :, 0]
+        shift = torch.where(ev_min > 1e-8 * ev_abs.clamp(min=1e-300), torch.zeros_like(ev_min),
+                            ev_min.neg().clamp(min=0) + 1e-3 * (1 + pg.abs().amax(1)))
+        d = -solve(shift)
         d = d * torch.clamp(5 / d.abs().amax(1).clamp(min=1e-300), max=1)[:, None]
         # Newton decrement: predicted decrease of f is about -g.d / 2
         done |= -(pg * d).sum(1) < dtol
-        t = torch.ones(idx.numel(), dtype=u.dtype, device=u.device)
-        searching = ~done
-        unew = ua.clone()
-        fnew = fa.clone()
-        for _ls in range(40):
-            sidx = torch.nonzero(searching).flatten()
-            if sidx.numel() == 0:
+
+        def armijo(cand, rows):
+            fc = f(cand, gi[rows])[0].detach()
+            return fc, torch.isfinite(fc) & (fc <= fa[rows] + 1e-4 * (g[rows] * (cand - ua[rows])).sum(1))
+
+        unew, fnew = ua.clone(), fa.clone()
+        accepted = torch.zeros_like(done)
+        s1 = torch.nonzero(~done).flatten()
+        cand = torch.minimum(torch.maximum(ua[s1] + d[s1], lo_a[s1]), hi_a[s1])
+        fc, ok = armijo(cand, s1)
+        unew[s1[ok]], fnew[s1[ok]] = cand[ok], fc[ok]
+        accepted[s1[ok]] = True
+        # halvings in runs of 8: most rejected steps settle within the first run
+        s2 = s1[~ok]
+        for h0 in range(0, halv.numel(), 8):
+            if s2.numel() == 0:
                 break
-            cand = torch.minimum(torch.maximum(ua[sidx] + t[sidx, None] * d[sidx], lo_a[sidx]), hi_a[sidx])
-            fc = f(cand, idx[sidx])[0].detach()
-            ok = torch.isfinite(fc) & (fc <= fa[sidx] + 1e-4 * (g[sidx] * (cand - ua[sidx])).sum(1))
-            acc = sidx[ok]
-            unew[acc] = cand[ok]
-            fnew[acc] = fc[ok]
-            searching[acc] = False
-            t[sidx[~ok]] /= 2
-        moved = ~done & ~searching
-        stalled = ~done & searching
+            hv = halv[h0:h0 + 8]
+            J = hv.numel()
+            cand = ua[s2, None] + hv[None, :, None] * d[s2, None]
+            cand = torch.minimum(torch.maximum(cand, lo_a[s2, None]), hi_a[s2, None]).reshape(-1, k)
+            fc, ok = armijo(cand, s2.repeat_interleave(J))
+            ok, fc, cand = ok.reshape(-1, J), fc.reshape(-1, J), cand.reshape(-1, J, k)
+            first = torch.argmax(ok.to(torch.int8), 1)  # first acceptable halving
+            hit = ok.any(1)
+            r = torch.arange(s2.numel(), device=dev)
+            unew[s2[hit]], fnew[s2[hit]] = cand[r, first][hit], fc[r, first][hit]
+            accepted[s2[hit]] = True
+            s2 = s2[~hit]
+        moved = ~done & accepted
+        stalled = ~done & ~accepted
         small = moved & ((unew - ua).abs().amax(1) < 1e-12)
         u[idx] = torch.where(moved[:, None], unew, ua)
         finished = done | stalled | small
         active[idx[finished]] = False
-    fu, s2 = f(u, torch.arange(G, device=u.device))
+    fu, s2 = f(u, genes)
     return u, fu.detach(), s2.detach()
+
+
+def _multistart(f, starts, lo, hi):
+    """_box_newton from every start at once; per gene, the best result (first start on ties)."""
+    m = len(starts)
+    G = starts[0].shape[0]
+    genes = torch.arange(G, device=starts[0].device).repeat(m)
+    u, fu, s2 = _box_newton(f, torch.cat(starts), lo.repeat(m, 1), hi.repeat(m, 1), genes=genes)
+    best = torch.argmin(fu.reshape(m, G), 0)
+    r = torch.arange(G, device=u.device)
+    return u.reshape(m, G, -1)[best, r], fu.reshape(m, G)[best, r], s2.reshape(m, G)[best, r]
 
 
 def _grid_starts(f, u0, lo, hi, n, m):
@@ -227,16 +283,7 @@ def phylo_reml(y, design, C, species=None, model="BM", bounds=None, start=None, 
         raise ValueError("model must be 'BM' or 'OUfixedRoot'")
     lo, hi = lo.to(Y.device).expand(G, -1), hi.to(Y.device).expand(G, -1)
     u0 = torch.minimum(torch.maximum(u0.to(Y.device).expand(G, -1), lo), hi)
-    u, n2llh, s2 = None, None, None
-    for start_u in _grid_starts(f, u0, lo[0], hi[0], grid, starts):
-        ui, fi, si = _box_newton(f, start_u, lo, hi)
-        if u is None:
-            u, n2llh, s2 = ui, fi, si
-        else:
-            better = fi < n2llh
-            u = torch.where(better[:, None], ui, u)
-            n2llh = torch.where(better, fi, n2llh)
-            s2 = torch.where(better, si, s2)
+    u, n2llh, s2 = _multistart(f, _grid_starts(f, u0, lo[0], hi[0], grid, starts), lo, hi)
     out = dict(n2llh=n2llh)
     if model == "BM":
         out.update(sigma2=s2, sigma2_error=torch.exp(u[:, 0]) * s2)
@@ -333,9 +380,20 @@ def _dense_objective(X, Y, cov_fn):
     return f
 
 
+def _ar1_whiten(A, phi, gap):
+    """Whiten A (B, n, m) under corr phi^|t_i - t_j| for sorted positions with gaps gap (n - 1,):
+    the AR(1) process is Markov, so w_1 = a_1 and w_i = (a_i - phi^g a_(i-1)) / sqrt(1 - phi^(2g)).
+    Returns the whitened A and log|R|."""
+    rho = phi[:, None] ** gap  # (B, n - 1)
+    p = phi[:, None]
+    v = torch.where(gap == 1, (1 - p) * (1 + p), 1 - (p * p) ** gap)  # 1 - phi^(2 gap)
+    rest = (A[:, 1:] - rho[:, :, None] * A[:, :-1]) * v.rsqrt()[:, :, None]
+    return torch.cat([A[:, :1], rest], 1), torch.log(v).sum(1)
+
+
 def ar1_reml(y, design, positions=None, device=None, grid=60):
     """Per-gene REML fit of an AR(1) correlation, as nlme::gls(correlation=corAR1(),
-    method="REML"), for samples at integer positions (default 0..n-1).
+    method="REML"), for samples at distinct integer positions (default 0..n-1).
 
     Returns per-gene phi, sigma, coefficients, var_beta and the REML logLik.
     """
@@ -343,31 +401,30 @@ def ar1_reml(y, design, positions=None, device=None, grid=60):
     X = as_tensor(design, Y.device)
     G, n = Y.shape
     pos = torch.arange(n, dtype=DTYPE, device=Y.device) if positions is None else as_tensor(positions, Y.device)
-    lag = (pos[:, None] - pos[None, :]).abs()
+    o = torch.argsort(pos)
+    Y, X, pos = Y[:, o], X[o], pos[o]
+    gap = pos.diff()
+    if bool((gap <= 0).any()):
+        raise ValueError("positions must be distinct")
 
-    def cov(u):
-        return torch.tanh(u[:, 0])[:, None, None] ** lag
+    def terms(phi, idx):
+        Xw, logdet = _ar1_whiten(X.expand(len(idx), n, X.shape[1]), phi, gap)
+        yw, _ = _ar1_whiten(Y[idx][:, :, None], phi, gap)
+        return Xw, yw[:, :, 0], logdet
 
-    f = _dense_objective(X, Y, cov)
+    def f(u, idx):
+        Xw, yw, logdet = terms(torch.tanh(u[:, 0]), idx)
+        return _reml_terms(Xw.transpose(1, 2) @ Xw, (Xw * yw[:, :, None]).sum(1), (yw * yw).sum(1), logdet, n)
+
     lo = torch.full((G, 1), -10.0, dtype=DTYPE, device=Y.device)
     hi = torch.full((G, 1), 10.0, dtype=DTYPE, device=Y.device)
     u0 = torch.zeros(G, 1, dtype=DTYPE, device=Y.device)
-    u, n2llh, s2 = None, None, None
-    for start_u in _grid_starts(f, u0, lo[0], hi[0], grid, 2):
-        ui, fi, si = _box_newton(f, start_u, lo, hi)
-        if u is None:
-            u, n2llh, s2 = ui, fi, si
-        else:
-            better = fi < n2llh
-            u, n2llh, s2 = (torch.where(better[:, None], ui, u), torch.where(better, fi, n2llh),
-                            torch.where(better, si, s2))
-    V = cov(u)
-    L = torch.linalg.cholesky(V)
-    Xw = torch.linalg.solve_triangular(L, X.expand(G, n, X.shape[1]), upper=False)
-    yw = torch.linalg.solve_triangular(L, Y[:, :, None], upper=False)
+    u, n2llh, s2 = _multistart(f, _grid_starts(f, u0, lo[0], hi[0], grid, 2), lo, hi)
+    phi = torch.tanh(u[:, 0])
+    Xw, yw, _ = terms(phi, torch.arange(G, device=Y.device))
     inv = torch.linalg.inv(Xw.transpose(1, 2) @ Xw)
-    beta = (inv @ (Xw.transpose(1, 2) @ yw))[:, :, 0]
-    return dict(phi=torch.tanh(u[:, 0]), sigma=s2.sqrt(), coefficients=beta,
+    beta = (inv @ (Xw.transpose(1, 2) @ yw[:, :, None]))[:, :, 0]
+    return dict(phi=phi, sigma=s2.sqrt(), coefficients=beta,
                 var_beta=s2[:, None, None] * inv, logLik=-n2llh / 2)
 
 
@@ -384,3 +441,147 @@ def split_replicates(C, tol=1e-9):
             species[same] = len(reps)
             reps.append(i)
     return torch.as_tensor(C[np.ix_(reps, reps)]), species
+
+
+def _alpha_from_t(t, T, lo, hi):
+    """alpha with 1 - rho'(alpha) = t (phyloDE's transformed alpha before atanh), by bisection
+    in log(alpha) within [lo, hi]."""
+    a, b = np.full(t.shape, math.log(lo)), np.full(t.shape, math.log(hi))
+    for _ in range(200):
+        m = (a + b) / 2
+        low = 1 - _rho_prime(np.exp(m), T) < t
+        a, b = np.where(low, m, a), np.where(low, b, m)
+    return np.exp((a + b) / 2)
+
+
+def phylo_eb_grid(C, model="OUfixedRoot", n_alpha=20, n_lambda=30, bounds=None):
+    """Grid of unit-height covariances V(alpha, lambda) = (lambda Vtree + (1 - lambda) diag) / max diag,
+    phyloDE's lambda-transformed tree. lambda is uniform on the logit scale over [-6, 6]; for OU,
+    alpha is uniform in 1 - rho'(alpha) (0 is BM, 1 a star tree) at grid midpoints."""
+    C = as_tensor(C).cpu()
+    T = float(C.diagonal().max())
+    lam = torch.sigmoid(torch.linspace(-6, 6, n_lambda, dtype=DTYPE))
+    if model == "BM":
+        trees, alpha = C[None], torch.full((1,), float("nan"), dtype=DTYPE)
+    elif model == "OUfixedRoot":
+        b = phylode_bounds(C) if bounds is None else bounds
+        t = (np.arange(n_alpha) + 0.5) / n_alpha
+        alpha = torch.as_tensor(_alpha_from_t(t, T, *b["alpha"]), dtype=DTYPE)
+        trees = ou_fixed_root_cov(C, alpha, T)
+    else:
+        raise ValueError("model must be 'BM' or 'OUfixedRoot'")
+    V = torch.stack([_lambda_transform_cov(tr, lm) for tr in trees for lm in lam])
+    a_grid = alpha.repeat_interleave(n_lambda)
+    l_grid = lam.repeat(len(trees))
+    return dict(V=V, alpha=a_grid, lambda_error=l_grid)
+
+
+def _grid_n2llh(Y, X, V, budget=2e7):
+    """-2 REML log-likelihood of every gene (rows of Y) under every covariance V[k]: (G, K)."""
+    G, n = Y.shape
+    K = V.shape[0]
+    kc = max(1, int(budget // (n * G)))
+    out = []
+    for s in range(0, K, kc):
+        L = torch.linalg.cholesky(V[s:s + kc])
+        Xw = torch.linalg.solve_triangular(L, X.expand(len(L), -1, -1), upper=False)
+        Yw = torch.linalg.solve_triangular(L, Y.T.expand(len(L), -1, -1), upper=False)
+        XtX = (Xw.transpose(1, 2) @ Xw)[:, None]
+        Xty = Yw.transpose(1, 2) @ Xw
+        yty = (Yw * Yw).sum(1)
+        logdet = 2 * torch.log(L.diagonal(dim1=1, dim2=2)).sum(1)[:, None]
+        out.append(_reml_terms(XtX, Xty, yty, logdet, n)[0].T)
+    return torch.cat(out, 1)
+
+
+def _npmle_squarem(loglik, max_iter, tol):
+    """Mixture weights pi over K components maximising mean_g log sum_k pi_k exp(loglik[g, k]),
+    by EM accelerated with SQUAREM (Varadhan and Roland 2008, scheme S3), monotone by fallback.
+    Stops when the KKT condition max_k mean_g L_gk / (L pi)_g <= 1 + tol holds; that bound also
+    caps the gap to the optimal mean log-likelihood at log(1 + tol)."""
+    G, K = loglik.shape
+    m = loglik.amax(1, keepdim=True)
+    Lik = torch.exp(loglik - m)
+    off = float(m.mean())
+
+    def em(p):
+        lp = Lik @ p
+        grad = (Lik.T @ (1 / lp)) / G
+        return p * grad, float(torch.log(lp).mean()) + off, float(grad.max())
+
+    p = torch.full((K,), 1 / K, dtype=loglik.dtype, device=loglik.device)
+    for it in range(max_iter):
+        p1, f, kkt = em(p)
+        if kkt <= 1 + tol:
+            break
+        p2, f1, _ = em(p1)
+        r = p1 - p
+        v = p2 - p1 - r
+        a = min(-float(r.norm() / v.norm().clamp(min=1e-300)), -1.0)
+        q = p - 2 * a * r + a * a * v
+        # Pull the step back towards a = -1 (where q = p2) until it is feasible: clamping at
+        # zero instead would make a component unrecoverable under the multiplicative EM update.
+        while bool((q <= 0).any()) and a < -1.0001:
+            a = (a - 1) / 2
+            q = p - 2 * a * r + a * a * v
+        if bool((q <= 0).any()):
+            q = p2
+        q, fq, _ = em(q / q.sum())
+        # em(.) reports the objective at its input; compare the extrapolated point with p1
+        p = q if fq >= f1 else p2
+    return p, f, it + 1
+
+
+def phylo_eb(y, design, C, model="OUfixedRoot", n_alpha=20, n_lambda=30, bounds=None, device=None,
+             max_iter=10000, tol=1e-4):
+    """Per-gene phylogenetic covariances by empirical Bayes over a grid of (alpha, lambda).
+
+    Each gene's REML likelihood (sigma^2 profiled out) is evaluated at every grid
+    covariance; a prior over the grid is estimated by maximising the marginal
+    likelihood over genes (nonparametric MLE, by EM); each gene's covariance is its
+    posterior mean of V. Genes whose likelihood is flat in alpha get the prior's
+    average, which is what keeps the per-gene estimate well posed with few species.
+
+    Returns V (genes, n, n) for lm_fit(sample_cov=V), the grid, the prior weights,
+    posterior means of lambda and of t = 1 - rho'(alpha) (OU), and the per-gene
+    posterior weights.
+    """
+    Y = as_tensor(y, device)
+    X = as_tensor(design, Y.device)
+    grid = phylo_eb_grid(C, model, n_alpha, n_lambda, bounds)
+    Vk = grid["V"].to(Y.device)
+    loglik = -_grid_n2llh(Y, X, Vk) / 2
+    K = Vk.shape[0]
+    pi, ll, it = _npmle_squarem(loglik, max_iter, tol)
+    logpi = torch.log(pi)
+    post = torch.softmax(loglik + logpi, 1)
+    n = Vk.shape[1]
+    V = (post @ Vk.reshape(K, n * n)).reshape(-1, n, n)
+    out = dict(V=V, prior=logpi.exp(), posterior=post, grid=grid, marginal_loglik=ll, iterations=it + 1,
+               lambda_error=post @ grid["lambda_error"].to(Y.device))
+    if model == "OUfixedRoot":
+        T = float(as_tensor(C).diagonal().max())
+        t = torch.as_tensor(1 - _rho_prime(grid["alpha"].numpy(), T), dtype=DTYPE, device=Y.device)
+        out["t_alpha"] = post @ t
+    return out
+
+
+def phylo_eb_pvalues(y, design, eb, trend=False, eps=1e-8):
+    """Moderated-t p-values averaged over each gene's posterior on the EB grid: sum_k w_gk p_gk,
+    with p_gk from lm_fit(sample_cov=V_k) + ebayes over the prior's support points.
+
+    Under flat priors on the coefficients this is twice the posterior probability of the
+    wrong sign, so it carries the uncertainty in V that a plug-in covariance ignores.
+    Returns (genes, coefficients).
+    """
+    from .ebayes import ebayes
+    from .lmfit import lm_fit
+
+    support = torch.nonzero(eb["prior"] > eps).flatten()
+    w = eb["posterior"][:, support]
+    w = w / w.sum(1, keepdim=True)
+    p = 0
+    for j, k in enumerate(support.tolist()):
+        fit = ebayes(lm_fit(y, design, sample_cov=eb["grid"]["V"][k]), trend=trend)
+        p = p + w[:, j:j + 1].to(fit.p_value.device) * fit.p_value
+    return p
