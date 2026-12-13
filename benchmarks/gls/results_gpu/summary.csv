@@ -1,86 +1,86 @@
 impl,task,genes,samples,correlation,lmfit,ebayes,total
 R nlme (1 thread),ar1,1000,10,4.517,0,0,4.517
 torch-limma cpu (4 threads),ar1,1000,10,0.3539,0,0,0.3539
-torch-limma cuda,ar1,1000,10,0.8759,0,0,0.8759
+torch-limma cuda,ar1,1000,10,0.5425,0,0,0.5425
 torch-limma cpu (4 threads),ar1,5000,10,0.9236,0,0,0.9236
-torch-limma cuda,ar1,5000,10,1.417,0,0,1.417
+torch-limma cuda,ar1,5000,10,0.5555,0,0,0.5555
 torch-limma cpu (4 threads),ar1,50000,10,6.058,0,0,6.058
-torch-limma cuda,ar1,50000,10,2.844,0,0,2.844
+torch-limma cuda,ar1,50000,10,1.66,0,0,1.66
 R nlme (1 thread),ar1,1000,40,3.598,0,0,3.598
 torch-limma cpu (4 threads),ar1,1000,40,1.271,0,0,1.271
-torch-limma cuda,ar1,1000,40,3.897,0,0,3.897
+torch-limma cuda,ar1,1000,40,3.01,0,0,3.01
 torch-limma cpu (4 threads),ar1,5000,40,3.128,0,0,3.128
-torch-limma cuda,ar1,5000,40,4.525,0,0,4.525
+torch-limma cuda,ar1,5000,40,3.92,0,0,3.92
 torch-limma cpu (4 threads),ar1,50000,40,23.04,0,0,23.04
-torch-limma cuda,ar1,50000,40,7.934,0,0,7.934
+torch-limma cuda,ar1,50000,40,6.22,0,0,6.22
 R limma (4 threads),block,2000,16,0.012,0.008,0.009,0.029
 torch-limma cpu (4 threads),block,2000,16,0.009316,0.002229,0.006096,0.01764
-torch-limma cuda,block,2000,16,0.03019,0.004904,0.03141,0.06757
+torch-limma cuda,block,2000,16,0.01493,0.004789,0.03034,0.05006
 R limma (4 threads),block,10000,16,0.025,0.009,0.015,0.049
 torch-limma cpu (4 threads),block,10000,16,0.01581,0.002865,0.01518,0.03385
-torch-limma cuda,block,10000,16,0.02926,0.004304,0.03245,0.06599
+torch-limma cuda,block,10000,16,0.01547,0.005309,0.03793,0.05887
 R limma (4 threads),block,50000,16,0.102,0.05,0.062,0.214
 torch-limma cpu (4 threads),block,50000,16,0.0553,0.01064,0.06108,0.127
-torch-limma cuda,block,50000,16,0.03804,0.005934,0.06722,0.1111
+torch-limma cuda,block,50000,16,0.02213,0.006148,0.07153,0.09943
 R limma (4 threads),block,2000,48,0.043,0.01,0.005,0.058
 torch-limma cpu (4 threads),block,2000,48,0.01118,0.002622,0.006053,0.01985
-torch-limma cuda,block,2000,48,0.02733,0.004687,0.0324,0.06442
+torch-limma cuda,block,2000,48,0.01561,0.005748,0.0375,0.05867
 R limma (4 threads),block,10000,48,0.184,0.022,0.012,0.218
 torch-limma cpu (4 threads),block,10000,48,0.02747,0.006494,0.01442,0.04839
-torch-limma cuda,block,10000,48,0.03777,0.005975,0.05265,0.09744
+torch-limma cuda,block,10000,48,0.01718,0.00563,0.0422,0.06556
 R limma (4 threads),block,50000,48,0.717,0.257,0.053,1.027
 torch-limma cpu (4 threads),block,50000,48,0.1361,0.03264,0.07693,0.2457
-torch-limma cuda,block,50000,48,0.04674,0.01564,0.06443,0.1272
+torch-limma cuda,block,50000,48,0.04119,0.01584,0.07614,0.133
 R limma (4 threads),block,2000,192,1.481,0.019,0.003,1.503
 torch-limma cpu (4 threads),block,2000,192,0.01757,0.005366,0.005486,0.02842
-torch-limma cuda,block,2000,192,0.1488,0.004884,0.03874,0.1924
+torch-limma cuda,block,2000,192,0.02014,0.005738,0.04373,0.0692
 R limma (4 threads),block,10000,192,4.73,0.136,0.011,4.877
 torch-limma cpu (4 threads),block,10000,192,0.1067,0.03478,0.01464,0.1561
-torch-limma cuda,block,10000,192,0.1252,0.005839,0.04456,0.1758
+torch-limma cuda,block,10000,192,0.03074,0.007166,0.05075,0.08808
 R limma (4 threads),block,50000,192,22.12,0.615,0.048,22.78
 torch-limma cpu (4 threads),block,50000,192,0.9745,0.2952,0.06441,1.334
-torch-limma cuda,block,50000,192,0.1635,0.0225,0.07712,0.2643
+torch-limma cuda,block,50000,192,0.07222,0.01935,0.09351,0.1864
 R limma (4 threads),blockNA,2000,16,0.012,0.003,0.013,0.028
 torch-limma cpu (4 threads),blockNA,2000,16,0.09422,0.005684,0.01001,0.1099
-torch-limma cuda,blockNA,2000,16,0.5682,0.007359,0.1026,0.6882
+torch-limma cuda,blockNA,2000,16,0.1004,0.008286,0.0933,0.2013
 R limma (4 threads),blockNA,10000,16,0.027,0.007,0.034,0.068
 torch-limma cpu (4 threads),blockNA,10000,16,0.2213,0.01243,0.02634,0.2601
-torch-limma cuda,blockNA,10000,16,1.212,0.009051,0.1242,1.345
+torch-limma cuda,blockNA,10000,16,0.1272,0.008026,0.1075,0.236
 R limma (4 threads),blockNA,50000,16,0.139,0.024,0.175,0.338
 torch-limma cpu (4 threads),blockNA,50000,16,0.6823,0.05324,0.1173,0.8529
-torch-limma cuda,blockNA,50000,16,1.843,0.01209,0.1494,2.028
+torch-limma cuda,blockNA,50000,16,0.1744,0.01227,0.1791,0.3651
 R limma (4 threads),blockNA,2000,48,0.041,0.004,0.009,0.054
 torch-limma cpu (4 threads),blockNA,2000,48,0.06443,0.006393,0.009683,0.0805
-torch-limma cuda,blockNA,2000,48,0.05903,0.006649,0.1046,0.1717
+torch-limma cuda,blockNA,2000,48,0.08689,0.01344,0.157,0.2608
 R limma (4 threads),blockNA,10000,48,0.191,0.011,0.034,0.236
 torch-limma cpu (4 threads),blockNA,10000,48,0.2701,0.02519,0.02454,0.3198
-torch-limma cuda,blockNA,10000,48,0.09612,0.008075,0.1179,0.2206
+torch-limma cuda,blockNA,10000,48,0.08812,0.01014,0.1481,0.2463
 R limma (4 threads),blockNA,50000,48,0.726,0.051,0.195,0.972
 torch-limma cpu (4 threads),blockNA,50000,48,1.69,0.1397,0.1135,1.944
-torch-limma cuda,blockNA,50000,48,0.2516,0.02063,0.1779,0.449
+torch-limma cuda,blockNA,50000,48,0.237,0.02064,0.2035,0.4611
 R limma (4 threads),blockNA,2000,192,0.963,0.008,0.007,0.978
 torch-limma cpu (4 threads),blockNA,2000,192,0.7409,0.01178,0.01093,0.7636
-torch-limma cuda,blockNA,2000,192,0.1724,0.009019,0.1535,0.3349
+torch-limma cuda,blockNA,2000,192,0.1696,0.008995,0.1398,0.3226
 R limma (4 threads),blockNA,10000,192,4.327,0.037,0.032,4.396
 torch-limma cpu (4 threads),blockNA,10000,192,4.191,0.08425,0.02497,4.3
-torch-limma cuda,blockNA,10000,192,0.7033,0.01904,0.1791,0.9014
+torch-limma cuda,blockNA,10000,192,0.7028,0.02013,0.1997,0.9226
 R limma (4 threads),blockNA,50000,192,20.76,0.147,0.155,21.07
 torch-limma cpu (4 threads),blockNA,50000,192,20.64,0.6073,0.09788,21.35
-torch-limma cuda,blockNA,50000,192,3.415,0.07124,0.1942,3.68
+torch-limma cuda,blockNA,50000,192,3.406,0.07177,0.2102,3.693
 R phyloDE (4 cores),phyloBM,2000,25,4.299,0,0.007,4.306
 torch-limma cpu (4 threads),phyloBM,2000,25,0.4308,0.00314,0.006842,0.4408
-torch-limma cuda,phyloBM,2000,25,0.2903,0.007209,0.05011,0.3476
+torch-limma cuda,phyloBM,2000,25,0.29,0.006044,0.03816,0.3342
 R phyloDE (4 cores),phyloBM,13722,25,17.02,0,0.018,17.04
 torch-limma cpu (4 threads),phyloBM,13722,25,1.767,0.004793,0.0175,1.789
-torch-limma cuda,phyloBM,13722,25,0.4804,0.007964,0.06504,0.5684
+torch-limma cuda,phyloBM,13722,25,0.4602,0.007708,0.06115,0.5166
 R phyloDE (4 cores),phyloBM,50000,25,62.86,0,0.085,62.95
 torch-limma cpu (4 threads),phyloBM,50000,25,5.828,0.01197,0.1486,5.989
-torch-limma cuda,phyloBM,50000,25,0.9351,0.008015,0.077,1.019
+torch-limma cuda,phyloBM,50000,25,0.7471,0.008903,0.08533,0.8428
 R phyloDE (4 cores),phyloOU,2000,25,11.54,0,0.004,11.54
 torch-limma cpu (4 threads),phyloOU,2000,25,7.731,0.002957,0.005673,7.739
-torch-limma cuda,phyloOU,2000,25,25.02,0.006238,0.03657,25.06
+torch-limma cuda,phyloOU,2000,25,6.012,0.007953,0.05108,6.071
 R phyloDE (4 cores),phyloOU,13722,25,73.1,0,0.016,73.11
 torch-limma cpu (4 threads),phyloOU,13722,25,20.03,0.005598,0.01859,20.05
-torch-limma cuda,phyloOU,13722,25,29.94,0.007539,0.06515,30.02
+torch-limma cuda,phyloOU,13722,25,7.776,0.006828,0.04936,7.831
 torch-limma cpu (4 threads),phyloOU,50000,25,57.74,0.01361,0.1034,57.86
-torch-limma cuda,phyloOU,50000,25,37.01,0.009479,0.08105,37.15
+torch-limma cuda,phyloOU,50000,25,12.67,0.01293,0.09962,12.78
