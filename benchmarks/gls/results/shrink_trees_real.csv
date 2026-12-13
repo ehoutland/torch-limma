@@ -1,0 +1,10 @@
+tree,species,samples,genes,method,calls
+mole-rat,4,25,13722,phyloDE consensus + BH,113
+mole-rat,4,25,13722,EB plug-in V + BH,275
+mole-rat,4,25,13722,"EB shrinkage, s < 0.05",0
+crayfish,14,34,3560,phyloDE consensus + BH,2
+crayfish,14,34,3560,EB plug-in V + BH,5
+crayfish,14,34,3560,"EB shrinkage, s < 0.05",6
+mammals,17,43,7210,phyloDE consensus + BH,93
+mammals,17,43,7210,EB plug-in V + BH,122
+mammals,17,43,7210,"EB shrinkage, s < 0.05",4
