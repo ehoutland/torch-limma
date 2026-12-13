@@ -14,8 +14,94 @@ def lowess(x, y, f=2 / 3, iter=3, delta=None):
     x, y = x[o], y[o]
     if delta is None:
         delta = 0.01 * float(x[-1] - x[0])
-    ys = clowess(x, y, f, iter, delta)
+    if x.device.type == "cpu":
+        # a loop over the fitted points touches each window once; on CPU that beats the
+        # padded, vectorised form, which pays for its many full-size passes
+        ys = torch.as_tensor(_clowess_loop(x.numpy(), y.numpy(), f, iter, delta))
+    else:
+        ys = clowess(x, y, f, iter, delta)
     return (x, ys) if is_tensor else (x.cpu().numpy(), ys.cpu().numpy())
+
+
+def _lowest(x, y, n, xs, nleft, nright, userw, rw):
+    """R clowess helper; indices are 0-based. Returns (ys, ok)."""
+    rng = x[n - 1] - x[0]
+    h = max(xs - x[nleft], x[nright] - xs)
+    h9 = 0.999 * h
+    h1 = 0.001 * h
+    r = np.abs(x[nleft:] - xs)
+    stop = np.nonzero((r > h9) & (x[nleft:] > xs))[0]
+    nrt = nleft + (stop[0] if stop.size else n - nleft)
+    r = r[:nrt - nleft]
+    w = np.where(r <= h1, 1.0, (1.0 - (r / h) ** 3) ** 3)
+    w = np.where(r <= h9, w, 0.0)
+    if userw:
+        w = w * rw[nleft:nrt]
+    a = w.sum()
+    if a <= 0.0:
+        return 0.0, False
+    w = w / a
+    xx = x[nleft:nrt]
+    if h > 0.0:
+        a = np.sum(w * xx)
+        b = xs - a
+        c = np.sum(w * (xx - a) ** 2)
+        if np.sqrt(c) > 0.001 * rng:
+            b /= c
+            w = w * (b * (xx - a) + 1.0)
+    return float(np.sum(w * y[nleft:nrt])), True
+
+
+def _clowess_loop(x, y, f, nsteps, delta):
+    n = x.size
+    ys = np.empty(n)
+    if n < 2:
+        ys[0] = y[0]
+        return ys
+    ns = max(2, min(n, int(f * n + 1e-7)))
+    rw = np.ones(n)
+    for it in range(1, nsteps + 2):
+        nleft, nright, last, i = 0, ns - 1, -1, 0
+        while True:
+            if nright < n - 1:
+                if x[i] - x[nleft] > x[nright + 1] - x[i]:
+                    nleft += 1
+                    nright += 1
+                    continue
+            ys[i], ok = _lowest(x, y, n, x[i], nleft, nright, it > 1, rw)
+            if not ok:
+                ys[i] = y[i]
+            if last < i - 1:
+                denom = x[i] - x[last]
+                j = np.arange(last + 1, i)
+                alpha = (x[j] - x[last]) / denom
+                ys[j] = alpha * ys[i] + (1.0 - alpha) * ys[last]
+            last = i
+            cut = x[last] + delta
+            i = last + 1
+            while i < n:
+                if x[i] > cut:
+                    break
+                if x[i] == x[last]:
+                    ys[i] = ys[last]
+                    last = i
+                i += 1
+            i = max(last + 1, i - 1)
+            if last >= n - 1:
+                break
+        res = y - ys
+        sc = np.sum(np.abs(res)) / n
+        if it > nsteps:
+            break
+        ar = np.abs(res)
+        m1 = n // 2
+        srt = np.sort(ar)
+        cmad = 3.0 * (srt[m1] + srt[n - m1 - 1]) if n % 2 == 0 else 6.0 * srt[m1]
+        if cmad < 1e-7 * sc:
+            break
+        c9, c1 = 0.999 * cmad, 0.001 * cmad
+        rw = np.where(ar <= c1, 1.0, np.where(ar <= c9, (1.0 - (ar / cmad) ** 2) ** 2, 0.0))
+    return ys
 
 
 def _anchors(xc, ns, delta):

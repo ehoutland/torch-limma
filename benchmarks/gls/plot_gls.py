@@ -8,6 +8,7 @@ import os
 import sys
 
 import pandas as pd
+from matplotlib.ticker import NullFormatter
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from plot import GRID, INK, MARKERS, SERIES, load_specs, plt  # noqa: E402
@@ -33,6 +34,8 @@ def total_figure(med, impls, colors, out):
                         label=impl, markeredgecolor="white", markeredgewidth=0.8)
         ax.set_xscale("log")
         ax.set_yscale("log")
+        ax.xaxis.set_minor_formatter(NullFormatter())
+        ax.yaxis.set_minor_formatter(NullFormatter())
         ax.set_title(f"{TASK[t]}\n{n} samples", fontsize=8.5)
         ax.set_xlabel("genes")
         ax.set_ylabel("seconds")
