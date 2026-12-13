@@ -87,36 +87,41 @@ def _gamma_fit(d, y, wt, b0, b1):
         db0 = torch.zeros_like(b0)
         db1 = torch.zeros_like(b1)
         stop = torch.zeros(G, dtype=torch.bool, device=d.device)
-        while bool(searching.any()):
-            lev = lev + searching
-            aa = a + lam
-            cc = c + lam
-            det = aa * cc - b * b
-            detbad = searching & ((det <= 0) | ~torch.isfinite(det))
-            ok &= ~detbad
-            active &= ~detbad
-            searching &= ~detbad
-            safe_det = torch.where(searching, det, torch.ones_like(det))
-            c0 = (cc * s0 - b * s1) / safe_det
-            c1 = (aa * s1 - b * s0) / safe_det
-            nb0 = b0_old + c0
-            nb1 = b1_old + c1
-            nmu = nb0[:, None] + nb1[:, None] * d
-            ndev = _gamma_dev(y, nmu, wt)
-            accept = searching & ((ndev <= dev_old) | (ndev / maxmu < 1e-15))
-            b0 = torch.where(accept, nb0, b0)
-            b1 = torch.where(accept, nb1, b1)
-            mu = torch.where(accept[:, None], nmu, mu)
-            dev = torch.where(accept, ndev, dev)
-            db0 = torch.where(accept, c0, db0)
-            db1 = torch.where(accept, c1, db1)
-            rejected = searching & ~accept
-            give_up = rejected & (lam / maxinfo > 1e15)
+        # Levenberg backtracking; a few genes can need dozens of doublings, so each pass
+        # evaluates only the genes still searching
+        while True:
+            si = torch.nonzero(searching).flatten()
+            if si.numel() == 0:
+                break
+            lev[si] += 1
+            aa = a[si] + lam[si]
+            cc = c[si] + lam[si]
+            bs, s0s, s1s = b[si], s0[si], s1[si]
+            det = aa * cc - bs * bs
+            detbad = (det <= 0) | ~torch.isfinite(det)
+            ok[si[detbad]] = False
+            active[si[detbad]] = False
+            si, aa, cc, bs, s0s, s1s, det = (si[~detbad], aa[~detbad], cc[~detbad], bs[~detbad],
+                                            s0s[~detbad], s1s[~detbad], det[~detbad])
+            searching[:] = False
+            c0 = (cc * s0s - bs * s1s) / det
+            c1 = (aa * s1s - bs * s0s) / det
+            nb0 = b0_old[si] + c0
+            nb1 = b1_old[si] + c1
+            nmu = nb0[:, None] + nb1[:, None] * d[si]
+            ndev = _gamma_dev(y[si], nmu, wt[si])
+            accept = (ndev <= dev_old[si]) | (ndev / maxmu[si] < 1e-15)
+            acc = si[accept]
+            b0[acc], b1[acc], mu[acc], dev[acc] = nb0[accept], nb1[accept], nmu[accept], ndev[accept]
+            db0[acc], db1[acc] = c0[accept], c1[accept]
+            rej = si[~accept]
+            give_up = lam[rej] / maxinfo[rej] > 1e15
             # give up: keep the old estimates and report success
-            active &= ~give_up
-            stop |= give_up
-            lam = torch.where(rejected & ~give_up, lam * 2, lam)
-            searching = rejected & ~give_up
+            active[rej[give_up]] = False
+            stop[rej[give_up]] = True
+            more = rej[~give_up]
+            lam[more] = lam[more] * 2
+            searching[more] = True
         accepted = active & ~stop
         done = accepted & (lam / maxinfo > 1e15)
         active &= ~done
