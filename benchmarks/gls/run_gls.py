@@ -188,6 +188,10 @@ def main():
             stages, out = time_torch(task, d, args.device)
             rows.append(dict(impl=impl, id=did, rep=r + 1, **stages))
         outs[did] = out
+        if args.device == "cuda":
+            # hand cached blocks back to the driver: cuSOLVER/cuBLAS allocate their workspaces
+            # with cudaMalloc, outside PyTorch's cache, and fail at handle creation without room
+            torch.cuda.empty_cache()
         np.asarray(out, dtype=float).tofile(os.path.join(datadir, f"out_torch_{did}.bin"))
         print(did, f"{rows[-1]['total']:.2f}s", flush=True)
 
