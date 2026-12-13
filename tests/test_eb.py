@@ -5,7 +5,7 @@ import pytest
 import torch
 from fixtures import load_fixture
 
-from torch_limma import ebayes, lm_fit, phylo_eb, phylo_eb_pvalues, phylo_reml, phylode_consensus, split_replicates
+from torch_limma import ebayes, lm_fit, phylo_eb, phylo_eb_pvalues, phylo_eb_shrink, phylo_reml, phylode_consensus, split_replicates
 from torch_limma.lmfit import as_tensor
 from torch_limma.phylo import _grid_n2llh, _npmle_squarem, phylo_eb_grid
 
@@ -97,3 +97,40 @@ def test_mixture_pvalues_single_support(mr):
     p = phylo_eb_pvalues(y[:200], X, one)
     ref = ebayes(lm_fit(y[:200], X, sample_cov=eb["grid"]["V"][k])).p_value
     assert torch.allclose(p, ref, rtol=1e-12)
+
+
+def test_ash_matches_ashr():
+    """The effect prior with one covariance component is ashr::ash(mixcompdist="normal")."""
+    from torch_limma.phylo import _ash_mixture
+
+    fx = load_fixture("ash_normal")
+    b = torch.as_tensor(fx["inputs"]["betahat"])[:, None]
+    s = torch.as_tensor(fx["inputs"]["sebetahat"])[:, None]
+    out = _ash_mixture(torch.zeros_like(b), b, s)
+    ref = fx["outputs"]
+    assert np.allclose(out["prior_sd"].numpy(), ref["sd"], rtol=1e-12)
+    assert np.abs(out["prior_weights"].numpy() - ref["pi"]).max() < 1e-4
+    assert np.abs(out["lfsr"].numpy() - ref["lfsr"]).max() < 1e-4
+    # s-values are cumulative means in lfsr order; near-tied lfsr can swap two genes' values
+    assert np.abs(np.sort(out["svalue"].numpy()) - np.sort(ref["svalue"])).max() < 1e-4
+    assert np.abs(out["posterior_mean"].numpy() - ref["posterior_mean"]).max() < 1e-3
+
+
+def test_t_likelihood_scale_mixture():
+    """The scale mixture used for the moderated-t likelihood reproduces the t density and its
+    tail probabilities (to 1% at the two-sided 1e-5 quantile) for the df each node count serves."""
+    from scipy.stats import norm
+    from scipy.stats import t as tdist
+
+    from torch_limma.phylo import _t_scale_nodes
+
+    x = np.linspace(-6, 6, 241)
+    for Q, df in ((16, 16.0), (16, 25.0), (16, 60.0), (64, 8.0), (64, 12.0)):
+        sd, lw = _t_scale_nodes(np.array([df]), Q)
+        sd, w = sd[0], np.exp(lw[0])
+        assert abs(w.sum() - 1) < 1e-10
+        mix = (norm.pdf(x[:, None] / sd) / sd * w).sum(1)
+        assert np.abs(mix - tdist.pdf(x, df)).max() < 1e-4
+        for p in (1e-3, 1e-5):
+            c = tdist.ppf(1 - p / 2, df)
+            assert abs((2 * norm.sf(c / sd) * w).sum() / p - 1) < 0.01
