@@ -47,8 +47,7 @@ for (k in which(as.logical(manifest$run_r))) {
       tt <- seq_len(m$samples)
       out <- vapply(seq_len(nrow(y)), function(i) {
         d <- data.frame(yi = y[i, ], x1 = design[, 2], x2 = design[, 3], idx = tt)
-        g <- gls(yi ~ x1 + x2, data = d, correlation = corAR1(form = ~ idx), method = "REML",
-                 control = glsControl(opt = "optim"))  # nlminb stops with "singular convergence" on some genes
+        g <- gls(yi ~ x1 + x2, data = d, correlation = corAR1(form = ~ idx), method = "REML")
         coef(g$modelStruct$corStruct, unconstrained = FALSE)
       }, numeric(1))
       t1 <- t2 <- t3 <- proc.time()[["elapsed"]]

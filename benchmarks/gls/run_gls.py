@@ -36,7 +36,9 @@ GRID = {
     "block": dict(genes=[2000, 10000, 50000], samples=[16, 48, 192], r_max_genes=50000),
     "phyloBM": dict(genes=[2000, 13722, 50000], samples=[25], r_max_genes=50000),
     "phyloOU": dict(genes=[2000, 13722, 50000], samples=[25], r_max_genes=13722),
-    "ar1": dict(genes=[1000, 5000, 50000], samples=[10, 40], r_max_genes=5000),
+    # nlme's default optimizer (nlminb) stops with "singular convergence" on a few of 5000
+    # simulated genes (phi near 1), and opt="optim" fails on others; 1000 genes run cleanly
+    "ar1": dict(genes=[1000, 5000, 50000], samples=[10, 40], r_max_genes=1000),
 }
 
 
@@ -186,6 +188,7 @@ def main():
             stages, out = time_torch(task, d, args.device)
             rows.append(dict(impl=impl, id=did, rep=r + 1, **stages))
         outs[did] = out
+        np.asarray(out, dtype=float).tofile(os.path.join(datadir, f"out_torch_{did}.bin"))
         print(did, f"{rows[-1]['total']:.2f}s", flush=True)
 
     res = pd.DataFrame(rows).merge(man[["id", "task", "genes", "samples"]], on="id")
