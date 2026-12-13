@@ -99,6 +99,32 @@ def _species_objective(st, K_fn, u_s):
     return f
 
 
+def _small_sym_eig_solve(H, g):
+    """Smallest and largest-magnitude eigenvalues of symmetric H (B, k, k), and a function
+    solving (H + shift I) x = g. Closed forms for k <= 2: batched eigh/solve go to cuSOLVER,
+    whose workspace for hundreds of thousands of tiny matrices can exceed GPU memory."""
+    k = H.shape[-1]
+    if k == 1:
+        ev = H[:, :, 0]
+        return ev[:, 0], ev.abs()[:, 0], lambda sh: g / (H[:, 0, 0] + sh)[:, None]
+    if k == 2:
+        a, b, c = H[:, 0, 0], H[:, 0, 1], H[:, 1, 1]
+        m = (a + c) / 2
+        r = torch.sqrt(((a - c) / 2) ** 2 + b * b)
+        ev_min, ev_max = m - r, m + r
+
+        def solve(sh):
+            aa, cc = a + sh, c + sh
+            det = aa * cc - b * b
+            return torch.stack([(cc * g[:, 0] - b * g[:, 1]) / det, (aa * g[:, 1] - b * g[:, 0]) / det], 1)
+
+        return ev_min, torch.maximum(ev_min.abs(), ev_max.abs()), solve
+    ev = torch.linalg.eigvalsh(H)
+    eye = torch.eye(k, dtype=H.dtype, device=H.device)
+    return ev[:, 0], ev.abs().amax(1), \
+        lambda sh: torch.linalg.solve(H + sh[:, None, None] * eye, g[:, :, None])[:, :, 0]
+
+
 def _box_newton(f, u0, lo, hi, genes=None, max_iter=200, gtol=1e-9, dtol=1e-12, max_halvings=40):
     """Minimise f(u, genes) (one value per row) over boxes lo <= u <= hi per row, by projected Newton.
 
@@ -138,14 +164,12 @@ def _box_newton(f, u0, lo, hi, genes=None, max_iter=200, gtol=1e-9, dtol=1e-12, 
         # Newton direction on free coordinates
         ff = free[:, :, None] & free[:, None, :]
         Hf = torch.where(ff, H, torch.zeros_like(H)) + torch.diag_embed((~free).to(H.dtype))
-        ev = torch.linalg.eigvalsh(Hf)
+        ev_min, ev_abs, solve = _small_sym_eig_solve(Hf, pg)
         # indefinite or near-singular Hessian: Levenberg shift, and cap the step at
         # 5 log-units so the line search starts from a sensible trial point
-        shift = torch.where(ev[:, 0] > 1e-8 * ev.abs().amax(1).clamp(min=1e-300),
-                            torch.zeros_like(ev[:, 0]),
-                            ev[:, 0].neg().clamp(min=0) + 1e-3 * (1 + pg.abs().amax(1)))
-        Hf = Hf + shift[:, None, None] * torch.eye(k, dtype=H.dtype, device=dev)
-        d = -torch.linalg.solve(Hf, pg[:, :, None])[:, :, 0]
+        shift = torch.where(ev_min > 1e-8 * ev_abs.clamp(min=1e-300), torch.zeros_like(ev_min),
+                            ev_min.neg().clamp(min=0) + 1e-3 * (1 + pg.abs().amax(1)))
+        d = -solve(shift)
         d = d * torch.clamp(5 / d.abs().amax(1).clamp(min=1e-300), max=1)[:, None]
         # Newton decrement: predicted decrease of f is about -g.d / 2
         done |= -(pg * d).sum(1) < dtol
