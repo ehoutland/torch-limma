@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "tests"))
 from fixtures import load_fixture  # noqa: E402
 
-from torch_limma import ebayes, lm_fit, phylo_eb, phylo_eb_pvalues, phylo_reml, phylode_consensus, split_replicates  # noqa: E402
+from torch_limma import ebayes, lm_fit, phylo_eb, phylo_eb_pvalues, phylo_eb_shrink, phylo_reml, phylode_consensus, split_replicates  # noqa: E402
 
 
 def pvals(y, X, V):
@@ -54,21 +54,34 @@ def main():
             fits = phylo_reml(y, X, Cs, species, args.model, device=args.device)
             Vc = phylode_consensus(fits, C, args.model)["V"]
             eb = phylo_eb(y, X, C, args.model, device=args.device)
+            truth = beta if scen != "null" else np.zeros(G)
+            null = truth == 0
             for meth, V in [("oracle V", torch.as_tensor(Vk[k])), ("phyloDE consensus", Vc),
-                            ("per-gene EB, posterior-mean V", eb["V"]), ("per-gene EB, mixture p", None)]:
-                p = pvals(y, X, V) if V is not None else phylo_eb_pvalues(y, X, eb)[:, 1].cpu().numpy()
-                null = ~de if scen != "null" else np.ones(G, bool)
-                o = np.sort(p)
-                bh = np.minimum.accumulate((o * G / np.arange(1, G + 1))[::-1])[::-1]
-                padj = np.empty(G)
-                padj[np.argsort(p)] = bh
-                row = dict(rep=rep, scenario=scen, method=meth,
-                           typeI_05=float(np.mean(p[null] < 0.05)), typeI_01=float(np.mean(p[null] < 0.01)),
-                           typeI_001=float(np.mean(p[null] < 0.001)))
+                            ("per-gene EB, posterior-mean V", eb["V"]), ("per-gene EB, mixture p", None),
+                            ("per-gene EB + effect shrinkage (s-value)", "shrink")]:
+                row = dict(rep=rep, scenario=scen, method=meth)
+                if isinstance(V, str):
+                    sh = phylo_eb_shrink(y, X, eb)
+                    called = sh["svalue"].cpu().numpy() < 0.05
+                    sign = np.sign(sh["posterior_mean"].cpu().numpy())
+                else:
+                    if V is None:
+                        p = phylo_eb_pvalues(y, X, eb)[:, 1].cpu().numpy()
+                    else:
+                        p = pvals(y, X, V)
+                    o = np.sort(p)
+                    bh = np.minimum.accumulate((o * G / np.arange(1, G + 1))[::-1])[::-1]
+                    padj = np.empty(G)
+                    padj[np.argsort(p)] = bh
+                    called = padj < 0.05
+                    sign = None
+                    row.update(typeI_05=float(np.mean(p[null] < 0.05)), typeI_01=float(np.mean(p[null] < 0.01)),
+                               typeI_001=float(np.mean(p[null] < 0.001)))
+                # a call is false if the gene is null or (for signed calls) has the wrong sign
+                false = called & (null | ((sign is not None) & (np.sign(truth) != (sign if sign is not None else 0))))
+                row.update(discoveries=int(called.sum()), false_rate=float(false.sum() / max(called.sum(), 1)))
                 if scen != "null":
-                    sig_ = padj < 0.05
-                    row.update(power_fdr05=float(sig_[de].mean()),
-                               fdp=float((sig_ & ~de).sum() / max(sig_.sum(), 1)))
+                    row.update(power=float(called[~null].mean()))
                 rows.append(row)
                 print(row, flush=True)
     df = pd.DataFrame(rows)

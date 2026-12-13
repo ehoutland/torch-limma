@@ -494,20 +494,29 @@ def _grid_n2llh(Y, X, V, budget=2e7):
     return torch.cat(out, 1)
 
 
-def _npmle_squarem(loglik, max_iter, tol):
-    """Mixture weights pi over K components maximising mean_g log sum_k pi_k exp(loglik[g, k]),
+def _npmle_squarem(loglik, max_iter, tol, prior_count=None):
+    """Mixture weights pi over K components maximising mean_g log sum_k pi_k exp(loglik[g, k])
+    (+ sum_k c_k log pi_k / G with prior_count c, a Dirichlet(c + 1) penalty as in ashr),
     by EM accelerated with SQUAREM (Varadhan and Roland 2008, scheme S3), monotone by fallback.
-    Stops when the KKT condition max_k mean_g L_gk / (L pi)_g <= 1 + tol holds; that bound also
-    caps the gap to the optimal mean log-likelihood at log(1 + tol)."""
+    Stops when the KKT condition max_k grad_k <= (1 + tol) lambda holds, grad the gradient
+    of the objective and lambda = 1 + sum(c) / G its value at the optimum on the support;
+    without a penalty that caps the gap to the optimum at log(1 + tol)."""
     G, K = loglik.shape
     m = loglik.amax(1, keepdim=True)
     Lik = torch.exp(loglik - m)
     off = float(m.mean())
+    c = torch.zeros(K, dtype=loglik.dtype, device=loglik.device) if prior_count is None else \
+        torch.as_tensor(prior_count, dtype=loglik.dtype, device=loglik.device)
+    lam = 1 + float(c.sum()) / G
+    pos = c > 0
 
     def em(p):
         lp = Lik @ p
-        grad = (Lik.T @ (1 / lp)) / G
-        return p * grad, float(torch.log(lp).mean()) + off, float(grad.max())
+        data = Lik.T @ (1 / lp)
+        grad = data / G + torch.where(pos, c / (G * p), torch.zeros_like(c))
+        pen = float((c[pos] * torch.log(p[pos])).sum()) / G
+        return (p * data + c) / (G + c.sum()), float(torch.log(lp).mean()) + off + pen, \
+            float(grad.max()) / lam
 
     p = torch.full((K,), 1 / K, dtype=loglik.dtype, device=loglik.device)
     for it in range(max_iter):
@@ -585,3 +594,115 @@ def phylo_eb_pvalues(y, design, eb, trend=False, eps=1e-8):
         fit = ebayes(lm_fit(y, design, sample_cov=eb["grid"]["V"][k]), trend=trend)
         p = p + w[:, j:j + 1].to(fit.p_value.device) * fit.p_value
     return p
+
+
+def _t_scale_nodes(df, Q):
+    """Scale mixture of normals for the t with per-gene df (G,): a t_df variable is
+    N(0, 1 / tau), tau ~ Gamma(df / 2, rate df / 2), integrated by generalized Gauss-Laguerre
+    quadrature. Returns sd multipliers and log weights, each (G, Q). The tail probability beyond
+    the two-sided 1e-5 t quantile is within 1% for df >= 16 with Q = 16 and for df >= 8 with
+    Q = 64; below df 8 the far tails are underweighted."""
+    from scipy.special import gammaln, roots_genlaguerre
+
+    df = np.minimum(np.asarray(df, dtype=float), 1e6)
+    sd = np.empty((df.size, Q))
+    lw = np.empty((df.size, Q))
+    for d in np.unique(df):
+        z, w = roots_genlaguerre(Q, d / 2 - 1)
+        i = df == d
+        sd[i] = np.sqrt(d / 2 / z)
+        lw[i] = np.log(w) - gammaln(d / 2)
+    return sd, lw
+
+
+def phylo_eb_shrink(y, design, eb, coef=-1, null_weight=10.0, grid_mult=math.sqrt(2), trend=False,
+                    eps=1e-8, max_iter=100000, tol=1e-8, n_sigma=None):
+    """Adaptive shrinkage (ashr/mashr style) of one coefficient under the EB covariance prior.
+
+    Each gene's covariance is one of the grid covariances V_k, with the prior and per-gene
+    REML weights from phylo_eb; the coefficient has prior w_0 delta_0 + sum_l w_l N(0, sigma_l^2)
+    on a geometric grid of sigma_l, with w estimated by maximum marginal likelihood (and a
+    Dirichlet penalty of null_weight on w_0, as ashr). Given V_k the GLS estimate is taken as
+    N(beta, s_k^2), s_k from lm_fit + ebayes with that covariance. The REML likelihood and the
+    GLS estimate are independent pieces of the full likelihood, so the posterior over (k, l)
+    is proportional to pi_k L_k(REML) w_l T(bhat_k; 0, s_k, sigma_l), the moderated-t likelihood
+    (as a scale mixture of normals over the posterior of the residual variance, by Gauss-Laguerre
+    quadrature with n_sigma nodes: 16 when every df_total >= 16, else 64)
+    convolved with N(0, sigma_l^2).
+
+    Returns lfsr (local false sign rate), svalue (mean lfsr of the genes at least as
+    significant: calling genes with svalue < q gives an expected false sign rate below q),
+    the posterior mean and P(beta = 0), and the fitted prior.
+    """
+    from .ebayes import ebayes
+    from .lmfit import lm_fit
+
+    support = torch.nonzero(eb["prior"] > eps).flatten()
+    logpost = torch.log(eb["posterior"][:, support].clamp(min=1e-300))
+    # The moderated t as the likelihood of the estimate: given V_k, bhat ~ N(beta, sigma^2 u) with
+    # s2_post / sigma^2 ~ Gamma(df / 2, rate df / 2) (df = df_total), a scale mixture of normals
+    bh, sk, lw = [], [], []
+    for k in support.tolist():
+        fit = ebayes(lm_fit(y, design, sample_cov=eb["grid"]["V"][k]), trend=trend)
+        j = coef % fit.coefficients.shape[1]
+        df = fit.df_total.cpu().numpy()
+        Q = n_sigma if n_sigma is not None else (16 if df.min() >= 16 else 64)
+        mult, logw = _t_scale_nodes(df, Q)
+        bh.append(fit.coefficients[:, j:j + 1].expand(-1, Q))
+        sk.append((fit.stdev_unscaled[:, j] * fit.s2_post.sqrt())[:, None]
+                  * torch.as_tensor(mult, dtype=logpost.dtype, device=fit.coefficients.device))
+        lw.append(torch.as_tensor(logw, dtype=logpost.dtype))
+    G = logpost.shape[0]
+    bh = torch.stack(bh, 1).to(logpost.device).reshape(G, -1)
+    sk = torch.stack(sk, 1).to(logpost.device).reshape(G, -1)
+    lw = torch.stack(lw, 1).to(logpost.device)
+    logpost = (logpost[:, :, None] + lw).reshape(G, -1)
+    out = _ash_mixture(logpost, bh, sk, null_weight, grid_mult, max_iter, tol)
+    out["null_weight"] = null_weight
+    return out
+
+
+def _ash_mixture(logpost, bh, sk, null_weight=10.0, grid_mult=math.sqrt(2), max_iter=100000, tol=1e-8):
+    """Normal means with a covariance mixture: gene g is in component k with log weight
+    logpost[g, k] (up to a per-gene constant), where its estimate is bh[g, k] ~ N(beta, sk[g, k]^2);
+    beta has the ashr prior w_0 delta_0 + sum_l w_l N(0, sigma_l^2). With one component this is
+    ashr::ash(mixcompdist="normal") with its default grid and null weight."""
+    smin = float(sk.min()) / 10
+    big = float((bh ** 2 - sk ** 2).max())
+    smax = 2 * math.sqrt(big) if big > 0 else 8 * smin
+    n_sig = int(math.ceil(math.log(smax / smin) / math.log(grid_mult))) + 1
+    sig = torch.cat([torch.zeros(1, dtype=bh.dtype),
+                     smax * grid_mult ** -torch.arange(n_sig, dtype=bh.dtype).flip(0)]).to(bh.device)
+    G, K = bh.shape
+    chunk = max(1, int(2e7 // (K * len(sig))))
+
+    def logn(sl):
+        tot = sk[sl, :, None] ** 2 + sig ** 2
+        return -0.5 * (math.log(2 * math.pi) + torch.log(tot) + bh[sl, :, None] ** 2 / tot)  # (g, K, L)
+
+    A = torch.cat([torch.logsumexp(logpost[sl, :, None] + logn(sl), 1)
+                   for sl in (slice(i, i + chunk) for i in range(0, G, chunk))])
+    pc = torch.zeros(len(sig), dtype=bh.dtype, device=bh.device)
+    pc[0] = null_weight - 1
+    w, _, _ = _npmle_squarem(A, max_iter, tol, prior_count=pc)
+    logw = torch.log(w.clamp(min=1e-300))
+    p0, pneg, pm = [], [], []
+    for i in range(0, G, chunk):
+        sl = slice(i, i + chunk)
+        r = logpost[sl, :, None] + logw + logn(sl)
+        r = torch.softmax(r.reshape(r.shape[0], -1), 1).reshape(r.shape)
+        s2, g2 = sk[sl, :, None] ** 2, sig[1:] ** 2
+        v = 1 / (1 / s2 + 1 / g2)
+        m = v * bh[sl, :, None] / s2
+        p0.append(r[:, :, 0].sum(1))
+        pneg.append((r[:, :, 1:] * torch.special.ndtr(-m / v.sqrt())).sum((1, 2)))
+        pm.append((r[:, :, 1:] * m).sum((1, 2)))
+    p0, pneg, pm = torch.cat(p0), torch.cat(pneg), torch.cat(pm)
+    ppos = (1 - p0 - pneg).clamp(min=0)
+    lfsr = torch.minimum(p0 + ppos, p0 + pneg).clamp(max=1)
+    order = torch.argsort(lfsr)
+    sval = torch.empty_like(lfsr)
+    sval[order] = torch.cumsum(lfsr[order], 0) / torch.arange(1, len(lfsr) + 1, dtype=lfsr.dtype,
+                                                                   device=lfsr.device)
+    return dict(lfsr=lfsr, svalue=sval, posterior_mean=pm, p_null=p0,
+                prior_weights=w, prior_sd=sig)
