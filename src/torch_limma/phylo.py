@@ -641,59 +641,78 @@ def phylo_eb_shrink(y, design, eb, coef=-1, null_weight=10.0, grid_mult=math.sqr
     logpost = torch.log(eb["posterior"][:, support].clamp(min=1e-300))
     # The moderated t as the likelihood of the estimate: given V_k, bhat ~ N(beta, sigma^2 u) with
     # s2_post / sigma^2 ~ Gamma(df / 2, rate df / 2) (df = df_total), a scale mixture of normals
-    bh, sk, lw = [], [], []
+    bh, sk, df = [], [], []
     for k in support.tolist():
         fit = ebayes(lm_fit(y, design, sample_cov=eb["grid"]["V"][k]), trend=trend)
         j = coef % fit.coefficients.shape[1]
-        df = fit.df_total.cpu().numpy()
-        Q = n_sigma if n_sigma is not None else (16 if df.min() >= 16 else 64)
-        mult, logw = _t_scale_nodes(df, Q)
-        bh.append(fit.coefficients[:, j:j + 1].expand(-1, Q))
-        sk.append((fit.stdev_unscaled[:, j] * fit.s2_post.sqrt())[:, None]
-                  * torch.as_tensor(mult, dtype=logpost.dtype, device=fit.coefficients.device))
-        lw.append(torch.as_tensor(logw, dtype=logpost.dtype))
-    G = logpost.shape[0]
-    bh = torch.stack(bh, 1).to(logpost.device).reshape(G, -1)
-    sk = torch.stack(sk, 1).to(logpost.device).reshape(G, -1)
-    lw = torch.stack(lw, 1).to(logpost.device)
-    logpost = (logpost[:, :, None] + lw).reshape(G, -1)
-    out = _ash_mixture(logpost, bh, sk, null_weight, grid_mult, max_iter, tol)
+        bh.append(fit.coefficients[:, j])
+        sk.append(fit.stdev_unscaled[:, j] * fit.s2_post.sqrt())
+        df.append(torch.as_tensor(fit.df_total).expand(fit.coefficients.shape[0]))
+    bh = torch.stack(bh, 1).to(logpost)
+    sk = torch.stack(sk, 1).to(logpost)
+    df = torch.stack(df, 1).to(logpost)
+    Q = n_sigma if n_sigma is not None else (16 if float(df.min()) >= 16 else 64)
+    out = _ash_mixture(logpost, bh, sk, null_weight, grid_mult, max_iter, tol, df=df, n_sigma=Q)
     out["null_weight"] = null_weight
     return out
 
 
-def _ash_mixture(logpost, bh, sk, null_weight=10.0, grid_mult=math.sqrt(2), max_iter=100000, tol=1e-8):
+def _ash_mixture(logpost, bh, sk, null_weight=10.0, grid_mult=math.sqrt(2), max_iter=100000, tol=1e-8,
+                 df=None, n_sigma=16):
     """Normal means with a covariance mixture: gene g is in component k with log weight
-    logpost[g, k] (up to a per-gene constant), where its estimate is bh[g, k] ~ N(beta, sk[g, k]^2);
-    beta has the ashr prior w_0 delta_0 + sum_l w_l N(0, sigma_l^2). With one component this is
-    ashr::ash(mixcompdist="normal") with its default grid and null weight."""
-    smin = float(sk.min()) / 10
-    big = float((bh ** 2 - sk ** 2).max())
+    logpost[g, k] (up to a per-gene constant), where its estimate is bh[g, k] ~ N(beta, sk[g, k]^2),
+    or with df (genes x K) a t with df[g, k] degrees of freedom and scale sk[g, k], as a scale mixture
+    of n_sigma normals (_t_scale_nodes); beta has the ashr prior w_0 delta_0 + sum_l w_l N(0, sigma_l^2).
+    With one normal component this is ashr::ash(mixcompdist="normal") with its default grid and
+    null weight. Everything is done in chunks of genes, so memory does not grow with G K n_sigma."""
+    G, K = bh.shape
+    Q = 1 if df is None else n_sigma
+
+    def comps(sl):
+        """Per-gene log weights, estimates and sds of the K * Q normal components, (g, K * Q)."""
+        if df is None:
+            return logpost[sl], bh[sl], sk[sl]
+        g = bh[sl].shape[0]
+        mult, lw = _t_scale_nodes(df[sl].reshape(-1).cpu().numpy(), Q)
+        mult = torch.as_tensor(mult, dtype=bh.dtype, device=bh.device).reshape(g, K, Q)
+        lw = torch.as_tensor(lw, dtype=bh.dtype, device=bh.device).reshape(g, K, Q)
+        return ((logpost[sl, :, None] + lw).reshape(g, -1), bh[sl, :, None].expand(g, K, Q).reshape(g, -1),
+                (sk[sl, :, None] * mult).reshape(g, -1))
+
+    chunks = [slice(i, i + max(1, int(2e6 // (K * Q)))) for i in range(0, G, max(1, int(2e6 // (K * Q))))]
+    smin, big = math.inf, -math.inf
+    for sl in chunks:
+        _, b, s = comps(sl)
+        smin, big = min(smin, float(s.min())), max(big, float((b ** 2 - s ** 2).max()))
+    smin /= 10
     smax = 2 * math.sqrt(big) if big > 0 else 8 * smin
     n_sig = int(math.ceil(math.log(smax / smin) / math.log(grid_mult))) + 1
     sig = torch.cat([torch.zeros(1, dtype=bh.dtype),
                      smax * grid_mult ** -torch.arange(n_sig, dtype=bh.dtype).flip(0)]).to(bh.device)
-    G, K = bh.shape
-    chunk = max(1, int(2e7 // (K * len(sig))))
+    step = max(1, int(2e7 // (K * Q * len(sig))))
+    chunks = [slice(i, i + step) for i in range(0, G, step)]
 
-    def logn(sl):
-        tot = sk[sl, :, None] ** 2 + sig ** 2
-        return -0.5 * (math.log(2 * math.pi) + torch.log(tot) + bh[sl, :, None] ** 2 / tot)  # (g, K, L)
+    def logn(b, s):
+        tot = s[:, :, None] ** 2 + sig ** 2
+        return -0.5 * (math.log(2 * math.pi) + torch.log(tot) + b[:, :, None] ** 2 / tot)  # (g, KQ, L)
 
-    A = torch.cat([torch.logsumexp(logpost[sl, :, None] + logn(sl), 1)
-                   for sl in (slice(i, i + chunk) for i in range(0, G, chunk))])
+    A = []
+    for sl in chunks:
+        lp, b, s = comps(sl)
+        A.append(torch.logsumexp(lp[:, :, None] + logn(b, s), 1))
+    A = torch.cat(A)
     pc = torch.zeros(len(sig), dtype=bh.dtype, device=bh.device)
     pc[0] = null_weight - 1
     w, _, _ = _npmle_squarem(A, max_iter, tol, prior_count=pc)
     logw = torch.log(w.clamp(min=1e-300))
     p0, pneg, pm = [], [], []
-    for i in range(0, G, chunk):
-        sl = slice(i, i + chunk)
-        r = logpost[sl, :, None] + logw + logn(sl)
+    for sl in chunks:
+        lp, b, s = comps(sl)
+        r = lp[:, :, None] + logw + logn(b, s)
         r = torch.softmax(r.reshape(r.shape[0], -1), 1).reshape(r.shape)
-        s2, g2 = sk[sl, :, None] ** 2, sig[1:] ** 2
+        s2, g2 = s[:, :, None] ** 2, sig[1:] ** 2
         v = 1 / (1 / s2 + 1 / g2)
-        m = v * bh[sl, :, None] / s2
+        m = v * b[:, :, None] / s2
         p0.append(r[:, :, 0].sum(1))
         pneg.append((r[:, :, 1:] * torch.special.ndtr(-m / v.sqrt())).sum((1, 2)))
         pm.append((r[:, :, 1:] * m).sum((1, 2)))
